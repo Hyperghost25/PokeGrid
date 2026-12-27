@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { buildGroundChunks, repaintGroundChunksInBounds, type AssetTextures, type GroundChunk } from './textures';
-import { SEM_TALL_GRASS, type BuildingSpec, type WorldData } from './types';
+import { SEM_TALL_GRASS, type BuildingSpec, type NpcSpec, type WorldData } from './types';
+import { spawnCampusNpcs } from './core/overworld';
 
 function scaleQuadUVs(geom: THREE.BufferGeometry, repeatU: number, repeatV: number): THREE.BufferGeometry {
   const uv = geom.attributes.uv as THREE.BufferAttribute;
@@ -202,8 +203,67 @@ export function buildWorldScene(
     points: Array<{ row: number; col: number }>;
     tiltX: number;
   }
+  interface NpcBillboard {
+    mesh: THREE.Mesh;
+    row: number;
+    col: number;
+    tiltX: number;
+  }
   let billboardBatches: BillboardBatch[] = [];
+  let npcBillboards: NpcBillboard[] = [];
   let currentBillboardYaw = 0;
+
+  const npcTextureCache = new Map<string, THREE.CanvasTexture>();
+  const getNpcTexture = (sprite: string): THREE.CanvasTexture => {
+    const existing = npcTextureCache.get(sprite);
+    if (existing) return existing;
+    const canvas = document.createElement('canvas');
+    canvas.width = 16;
+    canvas.height = 32;
+    const ctx = canvas.getContext('2d')!;
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.magFilter = THREE.NearestFilter;
+    tex.minFilter = THREE.NearestFilter;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const img = new Image();
+    img.onload = () => {
+      ctx.clearRect(0, 0, 16, 32);
+      ctx.drawImage(img, 0, 0, 16, 32, 0, 0, 16, 32);
+      tex.needsUpdate = true;
+    };
+    img.src = `/assets/ui/npcs/${sprite}.png`;
+    npcTextureCache.set(sprite, tex);
+    return tex;
+  };
+
+  const badgeTextureCache = new Map<string, THREE.CanvasTexture>();
+  const getNpcBadgeTexture = (role: NpcSpec['role']): THREE.CanvasTexture | null => {
+    if (role === 'guide') return null;
+    const existing = badgeTextureCache.get(role);
+    if (existing) return existing;
+    const canvas = document.createElement('canvas');
+    canvas.width = 24;
+    canvas.height = 24;
+    const ctx = canvas.getContext('2d')!;
+    ctx.fillStyle = role === 'trainer' ? '#dc2626' : '#ec4899';
+    ctx.beginPath();
+    ctx.arc(12, 12, 10, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 14px monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(role === 'trainer' ? '!' : '+', 12, 13);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.magFilter = THREE.NearestFilter;
+    tex.minFilter = THREE.NearestFilter;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    badgeTextureCache.set(role, tex);
+    return tex;
+  };
 
   const applyBillboardBatchYaw = (batch: BillboardBatch, yawRad: number) => {
     const dummy = new THREE.Object3D();
@@ -217,8 +277,16 @@ export function buildWorldScene(
     batch.inst.instanceMatrix.needsUpdate = true;
   };
 
+  const applyNpcYaw = (yawRad: number) => {
+    for (const n of npcBillboards) {
+      n.mesh.rotation.order = 'YXZ';
+      n.mesh.rotation.set(n.tiltX, yawRad, 0);
+    }
+  };
+
   const clearStructures = () => {
     billboardBatches = [];
+    npcBillboards = [];
     while (structuresGroup.children.length > 0) {
       const child = structuresGroup.children.pop()!;
       if (child instanceof THREE.Mesh || child instanceof THREE.InstancedMesh) {
@@ -355,6 +423,45 @@ export function buildWorldScene(
       0.95,
       -0.30
     );
+
+    // 5. Overworld NPCs & Trainers
+    const npcs = world.npcs ?? spawnCampusNpcs(world);
+    const shadowGeom = new THREE.CircleGeometry(0.32, 12);
+    shadowGeom.rotateX(-Math.PI / 2);
+    const shadowMat = new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.34 });
+    for (const npc of npcs) {
+      const cx = npc.col + 0.5;
+      const cz = npc.row + 0.5;
+      const shadow = new THREE.Mesh(shadowGeom.clone(), shadowMat);
+      shadow.position.set(cx, 0.02, cz);
+      structuresGroup.add(shadow);
+
+      const geom = new THREE.PlaneGeometry(0.95, 1.55);
+      geom.translate(0, 0.775, 0);
+      const mat = new THREE.MeshBasicMaterial({
+        map: getNpcTexture(npc.sprite),
+        transparent: true,
+        alphaTest: 0.45,
+        side: THREE.DoubleSide,
+      });
+      const mesh = new THREE.Mesh(geom, mat);
+      mesh.position.set(cx, 0, cz);
+      structuresGroup.add(mesh);
+
+      const badgeTex = getNpcBadgeTexture(npc.role);
+      if (badgeTex) {
+        const badgeGeom = new THREE.PlaneGeometry(0.42, 0.42);
+        badgeGeom.translate(0, 1.78, 0.02);
+        const badgeMesh = new THREE.Mesh(
+          badgeGeom,
+          new THREE.MeshBasicMaterial({ map: badgeTex, transparent: true, alphaTest: 0.25, side: THREE.DoubleSide })
+        );
+        mesh.add(badgeMesh);
+      }
+
+      npcBillboards.push({ mesh, row: npc.row, col: npc.col, tiltX: -0.28 });
+    }
+    applyNpcYaw(currentBillboardYaw);
   };
 
   populateStructures();
@@ -384,6 +491,7 @@ export function buildWorldScene(
       for (const batch of billboardBatches) {
         applyBillboardBatchYaw(batch, yawRad);
       }
+      applyNpcYaw(yawRad);
     },
   };
 }

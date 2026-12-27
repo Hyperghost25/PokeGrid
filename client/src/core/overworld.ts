@@ -7,6 +7,7 @@ import {
   SEM_ROAD_RESIDENTIAL,
   SEM_TALL_GRASS,
   type Direction,
+  type NpcSpec,
   type SignSpec,
   type WorldData,
 } from '../types.ts';
@@ -286,4 +287,197 @@ export function findNearestWalkable(targetR: number, targetC: number, world: Wor
     }
   }
   return world.playerStart;
+}
+
+export function findAdjacentNpc(row: number, col: number, npcAt: Map<string, NpcSpec>): NpcSpec | null {
+  for (const [nr, nc] of adjacentTiles(row, col)) {
+    const npc = npcAt.get(tileKey(nr, nc));
+    if (npc) return npc;
+  }
+  return null;
+}
+
+const CAMPUS_NPC_ROSTER: Array<Omit<NpcSpec, 'row' | 'col'> & { dr: number; dc: number; preferGrass?: boolean }> = [
+  {
+    id: 'npc_prof_oak',
+    name: 'Prof. Oak',
+    sprite: 'prof_oak',
+    role: 'guide',
+    dialogue: 'Welcome to PokeGrid! Battle campus trainers to level up your party and challenge the Gym!',
+    dr: -2,
+    dc: 2,
+  },
+  {
+    id: 'npc_bug_catcher_rick',
+    name: 'Bug Catcher Rick',
+    sprite: 'bug_catcher',
+    role: 'trainer',
+    trainerSlug: 'bug_catcher_rick',
+    rewardMoney: 72,
+    dialogue: 'Hey! My Bug Pokemon are itching for a real FireRed battle!',
+    defeatedDialogue: 'Whoa, your team is tough! Battle me again anytime for more EXP!',
+    dr: 2,
+    dc: -3,
+    preferGrass: true,
+  },
+  {
+    id: 'npc_nurse_field',
+    name: 'Field Nurse Joy',
+    sprite: 'nurse',
+    role: 'healer',
+    dialogue: 'You look tired from training! Want me to restore your Pokemon to full HP and PP?',
+    dr: -4,
+    dc: -2,
+  },
+  {
+    id: 'npc_bug_catcher_charlie',
+    name: 'Bug Catcher Charlie',
+    sprite: 'bug_catcher',
+    role: 'trainer',
+    trainerSlug: 'bug_catcher_charlie',
+    rewardMoney: 84,
+    dialogue: 'Our eyes met! That means a Pokemon battle!',
+    defeatedDialogue: 'My bugs need more training... Want a rematch?',
+    dr: 5,
+    dc: 3,
+    preferGrass: true,
+  },
+  {
+    id: 'npc_lass_janice',
+    name: 'Lass Janice',
+    sprite: 'lass',
+    role: 'trainer',
+    trainerSlug: 'lass_janice',
+    rewardMoney: 144,
+    dialogue: 'Are you new on campus? Let us test your team!',
+    defeatedDialogue: 'Nice strategy! I am ready for a rematch whenever you are.',
+    dr: -6,
+    dc: 5,
+  },
+  {
+    id: 'npc_youngster_josh',
+    name: 'Youngster Josh',
+    sprite: 'youngster',
+    role: 'trainer',
+    trainerSlug: 'youngster_josh',
+    rewardMoney: 160,
+    dialogue: 'I like shorts! They are comfy and easy to wear! Battle me!',
+    defeatedDialogue: 'You beat my Rattata! Rematch?',
+    dr: 4,
+    dc: -8,
+  },
+  {
+    id: 'npc_hiker_marcos',
+    name: 'Hiker Marcos',
+    sprite: 'hiker',
+    role: 'trainer',
+    trainerSlug: 'hiker_marcos',
+    rewardMoney: 360,
+    dialogue: 'Hahaha! My Rock-types will test your mettle!',
+    defeatedDialogue: 'Solid as a Geodude! Care for another round?',
+    dr: -9,
+    dc: -6,
+  },
+  {
+    id: 'npc_camper_liam',
+    name: 'Camper Liam',
+    sprite: 'camper',
+    role: 'trainer',
+    trainerSlug: 'camper_liam',
+    rewardMoney: 220,
+    dialogue: 'Camping out on the lawn! Let us have a warm-up battle!',
+    defeatedDialogue: 'Great match! Ready for a rematch?',
+    dr: 9,
+    dc: -4,
+    preferGrass: true,
+  },
+  {
+    id: 'npc_lass_miriam',
+    name: 'Lass Miriam',
+    sprite: 'lass',
+    role: 'trainer',
+    trainerSlug: 'lass_miriam',
+    rewardMoney: 176,
+    dialogue: 'My Oddish and Bellsprout love this campus sun! Battle us!',
+    defeatedDialogue: 'Whoa, well played! Battle again?',
+    dr: 8,
+    dc: 9,
+  },
+  {
+    id: 'npc_rocket_grunt',
+    name: 'Team Rocket Grunt',
+    sprite: 'rocket_m',
+    role: 'trainer',
+    trainerSlug: 'team_rocket_grunt_2',
+    rewardMoney: 352,
+    dialogue: 'Hey! Hand over your rare campus Pokemon—or battle me for them!',
+    defeatedDialogue: 'Tch! Team Rocket will remember this! Rematch?',
+    dr: -10,
+    dc: 10,
+  },
+];
+
+/** Deterministically place campus NPCs on walkable non-door tiles around playerStart. */
+export function spawnCampusNpcs(world: WorldData): NpcSpec[] {
+  if (world.npcs && world.npcs.length > 0) return world.npcs;
+
+  const occupied = new Set<string>();
+  occupied.add(tileKey(world.playerStart[0], world.playerStart[1]));
+  for (const b of world.buildings) {
+    occupied.add(tileKey(b.doorRow, b.doorCol));
+    occupied.add(tileKey(b.doorRow + 1, b.doorCol));
+  }
+  for (const s of world.signs) {
+    occupied.add(tileKey(s.row, s.col));
+  }
+
+  const isFreeWalkable = (r: number, c: number): boolean => {
+    if (r < 1 || r >= world.height - 1 || c < 1 || c >= world.width - 1) return false;
+    if (world.collision[r * world.width + c] !== 0) return false;
+    return !occupied.has(tileKey(r, c));
+  };
+
+  const placed: NpcSpec[] = [];
+  const [sr, sc] = world.playerStart;
+
+  for (const spec of CAMPUS_NPC_ROSTER) {
+    const targetR = Math.max(1, Math.min(world.height - 2, sr + spec.dr));
+    const targetC = Math.max(1, Math.min(world.width - 2, sc + spec.dc));
+    let chosen: [number, number] | null = null;
+
+    if (isFreeWalkable(targetR, targetC)) {
+      chosen = [targetR, targetC];
+    } else {
+      for (let rad = 1; rad <= 14 && !chosen; rad++) {
+        for (let dr = -rad; dr <= rad && !chosen; dr++) {
+          for (let dc = -rad; dc <= rad && !chosen; dc++) {
+            const nr = targetR + dr;
+            const nc = targetC + dc;
+            if (!isFreeWalkable(nr, nc)) continue;
+            if (spec.preferGrass && rad <= 4 && world.grid[nr * world.width + nc] !== SEM_TALL_GRASS) continue;
+            chosen = [nr, nc];
+          }
+        }
+      }
+      if (!chosen) {
+        for (let rad = 1; rad <= 16 && !chosen; rad++) {
+          for (let dr = -rad; dr <= rad && !chosen; dr++) {
+            for (let dc = -rad; dc <= rad && !chosen; dc++) {
+              const nr = targetR + dr;
+              const nc = targetC + dc;
+              if (isFreeWalkable(nr, nc)) chosen = [nr, nc];
+            }
+          }
+        }
+      }
+    }
+
+    if (chosen) {
+      occupied.add(tileKey(chosen[0], chosen[1]));
+      const { dr: _dr, dc: _dc, preferGrass: _pg, ...npcData } = spec;
+      placed.push({ ...npcData, row: chosen[0], col: chosen[1] });
+    }
+  }
+
+  return placed;
 }

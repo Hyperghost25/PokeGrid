@@ -14,6 +14,7 @@ import {
   SEM_TALL_GRASS,
   type BuildingSpec,
   type Direction,
+  type NpcSpec,
   type SignSpec,
   type WorldData,
 } from './types';
@@ -21,11 +22,13 @@ import {
   DIR_ANGLE,
   DIR_SHORT,
   doorKey,
+  findAdjacentNpc,
   findAdjacentSign,
   findNearestWalkable,
   findWalkablePath,
   screenDirToGridDir,
   SEM_LABELS,
+  spawnCampusNpcs,
   tileKey,
 } from './core/overworld';
 import { buildWorldScene } from './worldBuilder';
@@ -74,9 +77,13 @@ async function bootstrap(): Promise<void> {
   const player = new PlayerController(world, textures.playerSheet);
   scene.add(player.group);
 
-  // Quick lookup maps for interactive doors & signs (rebuilt after admin edits)
+  // Quick lookup maps for interactive doors, signs & NPCs (rebuilt after admin edits)
+  if (!world.npcs || world.npcs.length === 0) {
+    world.npcs = spawnCampusNpcs(world);
+  }
   const doorAt = new Map<string, BuildingSpec>();
   const signAt = new Map<string, SignSpec>();
+  const npcAt = new Map<string, NpcSpec>();
   const rebuildInteractiveIndexes = () => {
     doorAt.clear();
     for (const b of world.buildings) {
@@ -85,6 +92,13 @@ async function bootstrap(): Promise<void> {
     signAt.clear();
     for (const s of world.signs) {
       signAt.set(tileKey(s.row, s.col), s);
+    }
+    npcAt.clear();
+    for (const npc of world.npcs ?? []) {
+      npcAt.set(tileKey(npc.row, npc.col), npc);
+      if (npc.row >= 0 && npc.row < world.height && npc.col >= 0 && npc.col < world.width) {
+        world.collision[npc.row * world.width + npc.col] = 1;
+      }
     }
   };
   rebuildInteractiveIndexes();
@@ -244,7 +258,7 @@ async function bootstrap(): Promise<void> {
       actionBtn.classList.remove('visible');
       return;
     }
-    if (activeDoor || activeSign) actionBtn.classList.add('visible');
+    if (activeDoor || activeSign || activeNpc) actionBtn.classList.add('visible');
   };
 
   btnToolsToggle.addEventListener('click', () => {
@@ -392,11 +406,15 @@ async function bootstrap(): Promise<void> {
 
   let activeDoor: BuildingSpec | null = null;
   let activeSign: SignSpec | null = null;
+  let activeNpc: NpcSpec | null = null;
 
   const triggerInteract = () => {
     if (activeDoor) {
       actionBtn.classList.remove('visible');
       gameHud.interactDoor(activeDoor);
+    } else if (activeNpc) {
+      actionBtn.classList.remove('visible');
+      gameHud.interactNpc(activeNpc);
     } else if (activeSign) {
       actionBtn.classList.remove('visible');
       gameHud.showDialogue(`SIGNPOST: "${activeSign.label}"`);
@@ -722,12 +740,17 @@ async function bootstrap(): Promise<void> {
       doorHighlightMesh.visible = false;
     }
 
-    // Check facing/adjacent wooden signpost
+    // Check facing/adjacent wooden signpost & NPCs
     activeSign = findAdjacentSign(player.row, player.col, signAt);
+    activeNpc = findAdjacentNpc(player.row, player.col, npcAt);
 
     if (activeDoor) {
       const label = activeDoor.name.length > 26 ? `${activeDoor.name.slice(0, 25)}…` : activeDoor.name;
       actionBtn.textContent = `[E] ${label}`;
+      refreshActionBtnVisibility();
+    } else if (activeNpc) {
+      const verb = activeNpc.role === 'trainer' ? 'Battle' : 'Talk';
+      actionBtn.textContent = `[E] ${verb}: ${activeNpc.name}`;
       refreshActionBtnVisibility();
     } else if (activeSign) {
       actionBtn.textContent = '[E] Read Sign';

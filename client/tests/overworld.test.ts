@@ -4,11 +4,13 @@ import {
   DIR_ANGLE,
   DIR_SHORT,
   doorKey,
+  findAdjacentNpc,
   findAdjacentSign,
   findNearestWalkable,
   findWalkablePath,
   screenDirToGridDir,
   SEM_LABELS,
+  spawnCampusNpcs,
   TallGrassEncounterCounter,
   tileKey,
 } from '../src/core/overworld.ts';
@@ -88,4 +90,39 @@ test('tall grass encounters trigger on every 5th grass step and persist across n
   assert.equal(counter.recordStep(SEM_TALL_GRASS), false);
   counter.reset();
   assert.equal(counter.recordStep(SEM_TALL_GRASS), false);
+});
+
+test('spawnCampusNpcs places trainers/healer/guide on free walkable non-door tiles and findAdjacentNpc detects them', () => {
+  const world = makeWorld(40, 40, [[18, 22]]);
+  world.playerStart = [20, 20];
+  world.buildings.push({
+    id: 1,
+    name: 'PokeCenter',
+    kind: 'pokecenter',
+    row0: 14,
+    col0: 18,
+    width: 4,
+    height: 3,
+    doorRow: 16,
+    doorCol: 20,
+    hasMailbox: false,
+  });
+  const npcs = spawnCampusNpcs(world);
+  assert.equal(npcs.length, 10);
+  const coords = new Set<string>();
+  for (const n of npcs) {
+    const key = tileKey(n.row, n.col);
+    assert.equal(coords.has(key), false, `duplicate NPC tile ${key}`);
+    coords.add(key);
+    assert.notEqual(key, tileKey(20, 20));
+    assert.notEqual(key, tileKey(16, 20));
+    assert.notEqual(key, tileKey(17, 20));
+    assert.equal(world.collision[n.row * world.width + n.col], 0);
+  }
+  const trainers = npcs.filter((n) => n.role === 'trainer');
+  assert.equal(trainers.length, 8);
+  const npcMap = new Map(npcs.map((n) => [tileKey(n.row, n.col), n]));
+  const first = npcs[0];
+  assert.equal(findAdjacentNpc(first.row + 1, first.col, npcMap)?.id, first.id);
+  assert.equal(findAdjacentNpc(0, 0, npcMap), null);
 });

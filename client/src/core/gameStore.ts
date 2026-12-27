@@ -66,6 +66,20 @@ export class GameStore {
   public get pokedexCaught(): string[] { return this.state.pokedexCaught ?? []; }
   public get defeatedTrainers(): string[] { return this.state.defeatedTrainers ?? []; }
 
+  public markTrainerDefeated(trainerId: string): boolean {
+    if (!trainerId) return false;
+    const list = this.state.defeatedTrainers ?? [];
+    if (list.includes(trainerId)) return false;
+    this.state.defeatedTrainers = [...list, trainerId];
+    return true;
+  }
+
+  public addMoney(amount: number): void {
+    if (amount > 0) {
+      this.state.money = (this.state.money ?? 0) + Math.floor(amount);
+    }
+  }
+
   public hydrate(saved: GameState): void {
     this.state = saved;
     this.state.battle = null;

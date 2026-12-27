@@ -43,6 +43,17 @@ export interface SignSpec extends GridPoint {
   label: string;
 }
 
+export interface NpcSpec extends GridPoint {
+  id: string;
+  name: string;
+  sprite: string;
+  role: 'trainer' | 'healer' | 'guide';
+  dialogue: string;
+  defeatedDialogue?: string;
+  trainerSlug?: string;
+  rewardMoney?: number;
+}
+
 export interface WorldData {
   width: number;
   height: number;
@@ -56,4 +67,5 @@ export interface WorldData {
   trees: GridPoint[];
   fences: GridPoint[];
   signs: SignSpec[];
+  npcs?: NpcSpec[];
 }

@@ -13,7 +13,7 @@ import {
   type StarterSlug,
   type TrainerProfile,
 } from './trainerProfile';
-import type { BuildingSpec, Direction } from './types';
+import type { BuildingSpec, Direction, NpcSpec } from './types';
 import { AnimationQueue, type Scheduler } from './presentation/animationQueue';
 import { BattleStageRenderer } from './presentation/battleRenderer';
 import { WasmBattleStage } from './presentation/wasmBattleStage';
@@ -122,6 +122,8 @@ export class GameHud {
   private selectedMoveIdx = 0;
   private isAnimatingBattle = false;
   private activeTrainerBadgeId: string | null = null;
+  private activeTrainerId: string | null = null;
+  private activeTrainerRewardMoney = 0;
   private wasmEnginePromise: Promise<FireRedWasmEngine> | null = null;
   private wasmStage: WasmBattleStage | null = null;
   private wasmLoading = false;
@@ -343,6 +345,52 @@ export class GameHud {
 
   private dismissDialogueButton(label: string): { label: string; onClick: () => void } {
     return { label, onClick: () => this.closeDialogue() };
+  }
+
+  public interactNpc(npc: NpcSpec): void {
+    if (npc.role === 'guide') {
+      this.showDialogue(`${npc.name}: "${npc.dialogue}"`);
+      return;
+    }
+    if (npc.role === 'healer') {
+      this.showDialogue(`${npc.name}: "${npc.dialogue}"`, [
+        {
+          label: 'Heal Team',
+          primary: true,
+          onClick: () => {
+            this.store.healParty(true);
+            this.saveProgress();
+            this.sound.playSfx('ui_heal');
+            this.closeModal();
+            this.callbacks.onToast('Your party was restored to full HP & PP!');
+          },
+        },
+        { label: 'No thanks', onClick: () => this.closeModal() },
+      ]);
+      return;
+    }
+    if (npc.role === 'trainer' && npc.trainerSlug) {
+      const defeated = this.store.defeatedTrainers.includes(npc.id);
+      const line = defeated && npc.defeatedDialogue ? npc.defeatedDialogue : npc.dialogue;
+      const btnLabel = defeated ? 'Rematch!' : 'Battle!';
+      this.showDialogue(`${npc.name}: "${line}"`, [
+        {
+          label: btnLabel,
+          primary: true,
+          onClick: () => {
+            this.closeModal();
+            this.startTrainerBattle(
+              npc.trainerSlug!,
+              'grass',
+              undefined,
+              npc.id,
+              npc.rewardMoney ?? 120
+            );
+          },
+        },
+        { label: 'Later', onClick: () => this.closeModal() },
+      ]);
+    }
   }
 
   public interactDoor(bldg: BuildingSpec): void {
@@ -982,9 +1030,16 @@ export class GameHud {
     let msg = 'Battle finished!';
     if (outcome === BattleOutcome.WON) {
       let badgeMsg = '';
+      if (this.wasmIsTrainerBattle && this.activeTrainerId) {
+        this.store.markTrainerDefeated(this.activeTrainerId);
+      }
+      if (this.wasmIsTrainerBattle && this.activeTrainerRewardMoney > 0) {
+        this.store.addMoney(this.activeTrainerRewardMoney);
+        badgeMsg += ` +$${this.activeTrainerRewardMoney}`;
+      }
       if (this.wasmIsTrainerBattle && this.activeTrainerBadgeId && this.store.earnBadge(this.activeTrainerBadgeId)) {
         const b = this.badges.find((x) => x.id === this.activeTrainerBadgeId);
-        if (b) badgeMsg = ` Earned the ${b.name}!`;
+        if (b) badgeMsg += ` Earned the ${b.name}!`;
       }
       msg = `Victory!${badgeMsg}`;
     } else if (outcome === BattleOutcome.CAUGHT) {
@@ -1001,6 +1056,8 @@ export class GameHud {
     this.wasmLoading = false;
     this.wasmIsTrainerBattle = false;
     this.activeTrainerBadgeId = null;
+    this.activeTrainerId = null;
+    this.activeTrainerRewardMoney = 0;
     this.closeModal();
     this.battleOverlay.classList.remove('visible');
     this.callbacks.onBattleStateChanged(false);
@@ -1044,10 +1101,18 @@ export class GameHud {
       });
   }
 
-  public startTrainerBattle(trainerSlug: string, terrain = 'building', badgeId?: string): void {
+  public startTrainerBattle(
+    trainerSlug: string,
+    terrain = 'building',
+    badgeId?: string,
+    npcId?: string,
+    rewardMoney = 240
+  ): void {
     if (this.isBattleActive) return;
     const trainerId = resolveTrainerId(trainerSlug, this.engine.db);
     this.activeTrainerBadgeId = badgeId ?? null;
+    this.activeTrainerId = npcId ?? null;
+    this.activeTrainerRewardMoney = rewardMoney;
     this.encounterTracker.applyBattleImmunity(20, this.store.activeLead);
     this.wasmLoading = true;
     this.sound.unlock();
