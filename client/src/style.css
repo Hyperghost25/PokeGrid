@@ -2857,6 +2857,10 @@ canvas {
   padding: 16px;
   display: grid;
   gap: 12px;
+  background: #f8fafc;
+  color: #0f172a;
+  border: 3px solid #231f20;
+  border-radius: 10px;
 }
 
 .pg-pvp-head {
