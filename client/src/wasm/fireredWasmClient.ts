@@ -20,6 +20,7 @@ export const HostInputMode = {
   SWITCH: 3,
   BAG: 4,
   OVER: 5,
+  ENEMY_WAIT: 6,
 } as const;
 export type HostInputMode = (typeof HostInputMode)[keyof typeof HostInputMode];
 
@@ -212,6 +213,8 @@ export interface FireRedWasmExports {
   fr_set_bag_item: (itemId: number, qty: number) => void;
   fr_start_wild_battle: (terrainId: number) => void;
   fr_start_trainer_battle: (trainerId: number, terrainId: number) => void;
+  fr_start_pvp_battle: (seed: number, terrainId: number) => void;
+  fr_submit_enemy_action: (kind: number, idx: number) => void;
   fr_step_frame: (heldKeys: number, newKeys: number) => void;
   fr_step_until_input: (maxFrames: number) => number;
   fr_get_framebuffer_ptr: () => number;
@@ -526,6 +529,25 @@ export class FireRedWasmEngine {
 
   public startWildBattle(terrain = 'grass'): void {
     this.exports.fr_start_wild_battle(resolveTerrainId(terrain));
+  }
+
+  public startPvpBattle(seed: number, terrain = 'building'): void {
+    this.exports.fr_start_pvp_battle(seed >>> 0, resolveTerrainId(terrain));
+  }
+
+  public submitEnemyAction(kind: 0 | 1 | 2, idx: number): void {
+    this.exports.fr_submit_enemy_action(kind, idx);
+  }
+
+  public syncPeerPartyToWasm(peerParty: readonly MonInstance[], db: FireRedDatabase): void {
+    const count = Math.min(6, peerParty.length);
+    for (let slot = 0; slot < count; slot++) {
+      const m = peerParty[slot];
+      const spId = resolveSpeciesId(db, m.species);
+      const moves = m.moves.map((mv) => mv.moveId);
+      const personality = computePersonalityForMon(m, db);
+      this.setEnemyMon(slot, spId, m.level, moves, m.maxHp, personality);
+    }
   }
 
   public startTrainerBattle(trainerId: number, terrain = 'building'): void {
