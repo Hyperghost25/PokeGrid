@@ -38,7 +38,7 @@ home_*.png
 validation_report.png
 
 # Downloaded map, satellite imagery & runtime world data (generated locally by init.sh)
-data/
-cache/
+/data/
+/cache/
 client/public/world.json
 client/public/assets/real_satellite_overlay.png

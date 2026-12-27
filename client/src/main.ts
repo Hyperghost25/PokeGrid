@@ -11,104 +11,24 @@ import { SpriteBaker } from './spriteBaker';
 import { loadAllAssetTextures } from './textures';
 import { loadTrainerProfile, type TrainerProfile } from './trainerProfile';
 import {
-  SEM_OPEN_GROUND,
-  SEM_ROAD_MAIN,
-  SEM_ROAD_PATH,
-  SEM_ROAD_RESIDENTIAL,
   SEM_TALL_GRASS,
   type BuildingSpec,
   type Direction,
   type SignSpec,
   type WorldData,
 } from './types';
+import {
+  DIR_ANGLE,
+  DIR_SHORT,
+  doorKey,
+  findAdjacentSign,
+  findNearestWalkable,
+  findWalkablePath,
+  screenDirToGridDir,
+  SEM_LABELS,
+  tileKey,
+} from './core/overworld';
 import { buildWorldScene } from './worldBuilder';
-
-const SEM_LABELS: Record<number, string> = {
-  [SEM_OPEN_GROUND]: 'Open Grass',
-  [SEM_TALL_GRASS]: 'Tall Grass Park',
-  [SEM_ROAD_RESIDENTIAL]: 'Residential Street',
-  [SEM_ROAD_MAIN]: 'Arterial Road',
-  [SEM_ROAD_PATH]: 'Footpath',
-};
-
-function findWalkablePath(
-  startR: number,
-  startC: number,
-  goalR: number,
-  goalC: number,
-  world: WorldData,
-  maxNodes = 4000
-): Direction[] {
-  if (goalR < 0 || goalR >= world.height || goalC < 0 || goalC >= world.width) return [];
-  if (world.collision[goalR * world.width + goalC] !== 0) return [];
-  if (startR === goalR && startC === goalC) return [];
-
-  const total = world.width * world.height;
-  const parent = new Int32Array(total).fill(-1);
-  const moveDir = new Int8Array(total).fill(-1);
-  const startIdx = startR * world.width + startC;
-  const goalIdx = goalR * world.width + goalC;
-  parent[startIdx] = startIdx;
-
-  const queue: number[] = [startIdx];
-  const dirs: Array<[number, number, number]> = [
-    [1, 0, 0], // down
-    [-1, 0, 1], // up
-    [0, -1, 2], // left
-    [0, 1, 3], // right
-  ];
-  const names: Direction[] = ['down', 'up', 'left', 'right'];
-
-  let head = 0;
-  let found = false;
-  while (head < queue.length && head < maxNodes) {
-    const cur = queue[head++];
-    if (cur === goalIdx) {
-      found = true;
-      break;
-    }
-    const r = Math.floor(cur / world.width);
-    const c = cur % world.width;
-    for (const [dr, dc, dId] of dirs) {
-      const nr = r + dr;
-      const nc = c + dc;
-      if (nr < 0 || nr >= world.height || nc < 0 || nc >= world.width) continue;
-      const nIdx = nr * world.width + nc;
-      if (parent[nIdx] !== -1 || world.collision[nIdx] !== 0) continue;
-      parent[nIdx] = cur;
-      moveDir[nIdx] = dId;
-      queue.push(nIdx);
-    }
-  }
-
-  if (!found) return [];
-  const path: Direction[] = [];
-  let trace = goalIdx;
-  while (trace !== startIdx) {
-    path.push(names[moveDir[trace]]);
-    trace = parent[trace];
-  }
-  path.reverse();
-  return path;
-}
-
-function findNearestWalkable(targetR: number, targetC: number, world: WorldData): [number, number] {
-  const cr = Math.max(0, Math.min(world.height - 1, Math.round(targetR)));
-  const cc = Math.max(0, Math.min(world.width - 1, Math.round(targetC)));
-  if (world.collision[cr * world.width + cc] === 0) return [cr, cc];
-  for (let rad = 1; rad <= 12; rad++) {
-    for (let dr = -rad; dr <= rad; dr++) {
-      for (let dc = -rad; dc <= rad; dc++) {
-        const nr = cr + dr;
-        const nc = cc + dc;
-        if (nr >= 0 && nr < world.height && nc >= 0 && nc < world.width) {
-          if (world.collision[nr * world.width + nc] === 0) return [nr, nc];
-        }
-      }
-    }
-  }
-  return world.playerStart;
-}
 
 async function bootstrap(): Promise<void> {
   const app = document.getElementById('app');
@@ -160,11 +80,11 @@ async function bootstrap(): Promise<void> {
   const rebuildInteractiveIndexes = () => {
     doorAt.clear();
     for (const b of world.buildings) {
-      doorAt.set(`${b.doorRow + 1},${b.doorCol}`, b);
+      doorAt.set(doorKey(b.doorRow, b.doorCol), b);
     }
     signAt.clear();
     for (const s of world.signs) {
-      signAt.set(`${s.row},${s.col}`, s);
+      signAt.set(tileKey(s.row, s.col), s);
     }
   };
   rebuildInteractiveIndexes();
@@ -420,14 +340,6 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  const screenDirToGridDir = (screenDir: Direction, yawRad: number): Direction => {
-    const camHeadingDeg = ((-yawRad * 180) / Math.PI) % 360;
-    const screenOffset: Record<Direction, number> = { up: 0, right: 90, down: 180, left: 270 };
-    const worldDeg = (((camHeadingDeg + screenOffset[screenDir]) % 360) + 360) % 360;
-    const quad = Math.round(worldDeg / 90) % 4;
-    return (['up', 'right', 'down', 'left'] as const)[quad];
-  };
-
   btnView.addEventListener('click', () => {
     topDownMode = !topDownMode;
     btnView.textContent = topDownMode ? 'View: Overview' : 'View: 2.5D';
@@ -475,7 +387,6 @@ async function bootstrap(): Promise<void> {
 
   let activeDoor: BuildingSpec | null = null;
   let activeSign: SignSpec | null = null;
-  let tallGrassSteps = 0;
 
   const triggerInteract = () => {
     if (activeDoor) {
@@ -609,8 +520,6 @@ async function bootstrap(): Promise<void> {
   });
 
   // Google Maps-style Gyro / Compass & 4-Way Movement Heading
-  const DIR_ANGLE: Record<Direction, number> = { up: 0, right: 90, down: 180, left: 270 };
-  const DIR_SHORT: Record<Direction, string> = { up: 'N', right: 'E', down: 'S', left: 'W' };
   let gyroEnabled = false;
   let hasHardwareCompass = false;
   let smoothCompassDeg: number | null = null;
@@ -797,7 +706,7 @@ async function bootstrap(): Promise<void> {
     const inGrass = sem === SEM_TALL_GRASS;
     encounterBanner.classList.toggle('visible', inGrass);
 
-    activeDoor = doorAt.get(`${player.row},${player.col}`) ?? null;
+    activeDoor = doorAt.get(tileKey(player.row, player.col)) ?? null;
     if (activeDoor) {
       doorHighlightMesh.position.set(activeDoor.doorCol + 0.5, 0.035, activeDoor.doorRow + 1.5);
       doorHighlightMesh.visible = true;
@@ -806,20 +715,7 @@ async function bootstrap(): Promise<void> {
     }
 
     // Check facing/adjacent wooden signpost
-    const adjChecks: Array<[number, number]> = [
-      [player.row - 1, player.col],
-      [player.row + 1, player.col],
-      [player.row, player.col - 1],
-      [player.row, player.col + 1],
-    ];
-    activeSign = null;
-    for (const [sr, sc] of adjChecks) {
-      const hit = signAt.get(`${sr},${sc}`);
-      if (hit) {
-        activeSign = hit;
-        break;
-      }
-    }
+    activeSign = findAdjacentSign(player.row, player.col, signAt);
 
     if (activeDoor) {
       const label = activeDoor.name.length > 26 ? `${activeDoor.name.slice(0, 25)}…` : activeDoor.name;
@@ -871,12 +767,7 @@ async function bootstrap(): Promise<void> {
       gameHud.recordStep();
       updateTileStatus();
       const sem = world.grid[player.row * world.width + player.col];
-      if (sem === SEM_TALL_GRASS) {
-        tallGrassSteps += 1;
-        if (tallGrassSteps % 5 === 0) {
-          gameHud.startWildEncounter();
-        }
-      }
+      gameHud.checkGrassEncounterStep(sem === SEM_TALL_GRASS);
     }
 
     // Smooth Paper Mario orbital yaw interpolation + billboard tracking

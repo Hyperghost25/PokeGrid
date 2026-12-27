@@ -1,3 +1,5 @@
+import { localStorageAdapter, type StorageAdapter } from './storage/browserStorage.ts';
+
 export type TrainerGender = 'boy' | 'girl';
 export type TrainerArchetype = 'ace' | 'trailblazer' | 'ranger' | 'skater' | 'scholar' | 'camper';
 export type HairStyleId = 'spiky' | 'bob' | 'wavy' | 'ponytail';
@@ -262,9 +264,9 @@ function findNearestRamp(list: ColorRamp[], legacyHex?: string): ColorRamp {
   return list.find((r) => r.base.toLowerCase() === lower) ?? list[0];
 }
 
-export function loadTrainerProfile(): TrainerProfile {
+export function loadTrainerProfile(storage: StorageAdapter = localStorageAdapter): TrainerProfile {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = storage.getItem(STORAGE_KEY);
     if (!raw) return createDefaultProfile();
     const parsed = JSON.parse(raw) as Partial<TrainerProfile> & {
       bodyStyle?: string;
@@ -311,9 +313,9 @@ export function loadTrainerProfile(): TrainerProfile {
   }
 }
 
-export function saveTrainerProfile(profile: TrainerProfile): void {
+export function saveTrainerProfile(profile: TrainerProfile, storage: StorageAdapter = localStorageAdapter): void {
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(profile));
+    storage.setItem(STORAGE_KEY, JSON.stringify(profile));
   } catch {
     // Ignore private-mode / quota errors
   }

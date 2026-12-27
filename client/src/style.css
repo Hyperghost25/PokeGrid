@@ -1083,6 +1083,26 @@ canvas {
   will-change: transform, opacity, filter;
 }
 
+.fr-mon-mask-fx {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 108px;
+  height: 108px;
+  z-index: 4;
+  pointer-events: none;
+  image-rendering: pixelated;
+  translate: 0 calc(-1 * (var(--sprite-offset-y, 0px) + var(--sprite-elevation, 0px)));
+  mask-size: contain;
+  -webkit-mask-size: contain;
+  mask-repeat: no-repeat;
+  -webkit-mask-repeat: no-repeat;
+  mask-position: center bottom;
+  -webkit-mask-position: center bottom;
+  opacity: 0;
+  will-change: transform, opacity, background-position;
+}
+
 .fr-mon-sprite.fr-anim-enter { animation: fr-mon-enter 850ms cubic-bezier(0.18, 0.72, 0.25, 1) both; }
 .fr-mon-sprite.fr-anim-lunge { animation: fr-mon-lunge 380ms ease-out both; }
 .fr-mon-sprite.fr-anim-hit { animation: fr-mon-hit 420ms ease-out both; }
@@ -1161,6 +1181,297 @@ canvas {
 
 @keyframes fr-particle-play {
   to { background-position: 0 100%; opacity: 0; }
+}
+
+/* Persistent Canvas FX, Weather, Curtain, Trainer Sprites, Ability Callout & Level-up Flash */
+.fr-weather-canvas,
+.fr-fx-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  image-rendering: pixelated;
+}
+.fr-weather-canvas { z-index: 3; }
+.fr-fx-canvas { z-index: 6; }
+
+.fr-battle-tint {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.fr-battle-tint.active { opacity: 0.48; background: #0f172a; }
+.fr-battle-tint.active.tint-psychic { background: #701a75; }
+.fr-battle-tint.active.tint-ghost { background: #312e81; }
+.fr-battle-tint.active.tint-fire { background: #7c2d12; }
+
+.fr-battle-curtain {
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  pointer-events: none;
+  opacity: 0;
+  background: #0f172a;
+}
+.fr-battle-curtain.active {
+  animation: fr-curtain-blink 400ms steps(4, end) both;
+}
+@keyframes fr-curtain-blink {
+  0% { opacity: 1; background: #e2e8f0; }
+  35% { opacity: 0.9; background: #1e293b; }
+  70% { opacity: 0.6; background: #0f172a; }
+  100% { opacity: 0; }
+}
+
+.fr-ability-callout {
+  position: absolute;
+  left: 12px;
+  bottom: 96px;
+  z-index: 9;
+  background: #1e293b;
+  color: #facc15;
+  border: 2px solid #f8fafc;
+  border-radius: 5px;
+  padding: 4px 10px;
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  opacity: 0;
+  transform: translateX(-16px);
+  transition: opacity 160ms ease, transform 160ms ease;
+  pointer-events: none;
+}
+.fr-ability-callout.visible {
+  opacity: 1;
+  transform: translateX(0);
+}
+
+.fr-trainer-enemy-sprite {
+  position: relative;
+  z-index: 3;
+  width: 104px;
+  height: 104px;
+  object-fit: contain;
+  image-rendering: pixelated;
+}
+
+.fr-trainer-player-sprite {
+  position: relative;
+  z-index: 3;
+  width: 64px;
+  height: 64px;
+  transform: scale(1.7);
+  transform-origin: center bottom;
+  background-repeat: no-repeat;
+  background-size: 64px auto;
+  image-rendering: pixelated;
+}
+
+.fr-hb-levelup-flash {
+  box-shadow: 0 0 0 3px #38bdf8, 0 0 16px #facc15;
+  filter: brightness(1.18);
+}
+
+.fr-party-card.selected {
+  outline: 3px solid #facc15;
+  outline-offset: -2px;
+}
+
+/* Summary Screen, Poké Mart & Bill's PC Modal Styles */
+.fr-summary-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  color: #0f172a;
+}
+.fr-summary-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: #1d4ed8;
+  color: #ffffff;
+  border: 2px solid #231f20;
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 11px;
+  font-weight: 900;
+}
+.fr-summary-tabs {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.fr-summary-tabs .fr-pill-btn-mini.active {
+  background: #facc15;
+  color: #231f20;
+}
+.fr-summary-layout {
+  display: grid;
+  grid-template-columns: 150px 1fr;
+  gap: 10px;
+}
+@media (max-width: 520px) {
+  .fr-summary-layout {
+    grid-template-columns: 1fr;
+  }
+}
+.fr-summary-portrait {
+  background: #f8fafc;
+  border: 2px solid #231f20;
+  border-radius: 6px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+.fr-sum-title-bar {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 900;
+}
+.fr-sum-sprite {
+  width: 96px;
+  height: 96px;
+  image-rendering: pixelated;
+  object-fit: contain;
+}
+.fr-sum-submeta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10px;
+  font-weight: 900;
+}
+.fr-shiny-star { color: #eab308; }
+.fr-sum-pane {
+  background: #ffffff;
+  border: 2px solid #231f20;
+  border-radius: 6px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 11px;
+}
+.fr-sum-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px dashed #cbd5e1;
+  padding-bottom: 3px;
+}
+.fr-sum-memo {
+  margin-top: 4px;
+  font-size: 10.5px;
+  color: #475569;
+  line-height: 1.35;
+}
+.fr-sum-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 5px;
+}
+.fr-sum-stat {
+  display: flex;
+  justify-content: space-between;
+  background: #f1f5f9;
+  padding: 4px 7px;
+  border-radius: 4px;
+  font-size: 10.5px;
+}
+.fr-sum-ability {
+  margin-top: 4px;
+  padding: 6px 8px;
+  background: #eff6ff;
+  border: 1.5px solid #93c5fd;
+  border-radius: 5px;
+  font-size: 10.5px;
+}
+.fr-sum-moves-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fr-sum-move-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 2px solid #cbd5e1;
+  border-radius: 5px;
+  background: #f8fafc;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 800;
+  cursor: pointer;
+}
+.fr-sum-move-row.selected {
+  border-color: #2563eb;
+  background: #eff6ff;
+}
+.fr-sum-move-type {
+  font-size: 9px;
+  background: #1e293b;
+  color: #f8fafc;
+  padding: 2px 5px;
+  border-radius: 3px;
+}
+.fr-sum-move-detail {
+  padding: 6px 8px;
+  background: #f8fafc;
+  border-radius: 5px;
+  border: 1.5px solid #cbd5e1;
+  font-size: 10.5px;
+}
+.fr-mart-list {
+  max-height: 240px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px;
+}
+.fr-pc-columns {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+@media (max-width: 520px) {
+  .fr-pc-columns {
+    grid-template-columns: 1fr;
+  }
+}
+.fr-pc-col {
+  background: #f8fafc;
+  border: 2px solid #231f20;
+  border-radius: 6px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+.fr-pc-col-title {
+  font-size: 10px;
+  font-weight: 900;
+  color: #1d4ed8;
+  margin-bottom: 4px;
+}
+.fr-pc-empty {
+  font-size: 10.5px;
+  color: #64748b;
+  padding: 12px 4px;
+  text-align: center;
 }
 
 /* Battle Bottom Row: Red Message Box + Blue Command Box OR Fight Split */

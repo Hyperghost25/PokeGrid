@@ -1,8 +1,10 @@
-import {
-  defaultStatStages,
-  FireRedEngine,
-  type MonInstance,
-} from './engine/fireredEngine';
+import { BattleSoundEngine } from './audio/soundEngine';
+import { getUsableMoveIndices } from './core/battleAI';
+import type { BattleVisualEvent } from './core/battleEvents';
+import { isWildAllowedByRepel, WildEncounterRateTracker } from './core/overworld';
+import { parseGameState, serializeGameState } from './core/persistence';
+import { getExpForLevel, getExpProgressPct } from './core/stats';
+import { FireRedEngine, type MonInstance } from './engine/fireredEngine';
 import type { BakedCharacterOutput } from './spriteBaker';
 import {
   ARCHETYPE_PRESETS,
@@ -11,29 +13,42 @@ import {
   type TrainerProfile,
 } from './trainerProfile';
 import type { BuildingSpec, Direction } from './types';
+import { AnimationQueue, type Scheduler } from './presentation/animationQueue';
+import { BattleStageRenderer } from './presentation/battleRenderer';
+import {
+  bagModalHtml,
+  martModalHtml,
+  partyModalHtml,
+  pcBoxModalHtml,
+  summaryModalHtml,
+  trainerModalHtml,
+  type SummaryPage,
+} from './presentation/hudTemplates';
+import { GameStore } from './core/gameStore';
+import type { BagInventory, BadgeInfo } from './core/gameState';
+import {
+  getPocketEntries as buildPocketEntries,
+  itemDisplayName,
+  POKEMART_STOCK,
+  type BagPocket,
+  type BagEntry,
+} from './core/inventory';
+import { localStorageAdapter, type StorageAdapter } from './storage/browserStorage';
 
-export interface BagInventory {
-  capsules: {
-    poke_ball: number;
-    great_ball: number;
-    ultra_ball: number;
-    master_ball: number;
-  };
-  items: {
-    potion: number;
-    soda_pop: number;
-    full_restore: number;
-    revive: number;
-  };
-  keyItems: string[];
-}
+export type { BagInventory, BadgeInfo } from './core/gameState';
 
-export interface BadgeInfo {
-  id: string;
-  name: string;
-  zone: string;
-  earned: boolean;
-}
+const SAVE_STORAGE_KEY = 'pokegrid_gamestate_v2';
+
+const GYM_CHALLENGERS = [
+  { slug: 'leader_brock', badgeId: 'stone' },
+  { slug: 'leader_misty', badgeId: 'tide' },
+  { slug: 'leader_lt_surge', badgeId: 'spark' },
+  { slug: 'leader_erika', badgeId: 'leaf' },
+  { slug: 'leader_koga', badgeId: 'gale' },
+  { slug: 'leader_sabrina', badgeId: 'frost' },
+  { slug: 'leader_blaine', badgeId: 'flame' },
+  { slug: 'leader_giovanni', badgeId: 'crown' },
+] as const;
 
 export interface HudCallbacks {
   onToast: (msg: string, ms?: number) => void;
@@ -42,8 +57,8 @@ export interface HudCallbacks {
   onOpenCustomizer?: () => void;
 }
 
-type BagPocket = 'items' | 'balls' | 'key';
 type PartyContext = 'overworld' | 'bag-item' | 'battle-switch';
+type ActiveModal = 'party' | 'bag' | 'trainer' | 'summary' | 'mart' | 'pc' | null;
 
 export class GameHud {
   private readonly layer: HTMLElement;
@@ -57,58 +72,62 @@ export class GameHud {
   private readonly modalBody: HTMLElement;
   private readonly battleOverlay: HTMLElement;
 
-  public party: MonInstance[];
+  public readonly store: GameStore;
+  private readonly sound = new BattleSoundEngine();
+  private readonly animations: AnimationQueue;
+  private readonly battleRenderer: BattleStageRenderer;
+  private readonly storage: StorageAdapter;
+  private readonly encounterTracker = new WildEncounterRateTracker();
 
-  public bag: BagInventory = {
-    capsules: { poke_ball: 8, great_ball: 3, ultra_ball: 1, master_ball: 1 },
-    items: { potion: 5, soda_pop: 2, full_restore: 1, revive: 2 },
-    keyItems: ['town_map', 'bicycle', 'fame_checker'],
-  };
+  public get party(): MonInstance[] { return this.store.party; }
+  public get bag(): BagInventory { return this.store.bag; }
+  public get badges(): BadgeInfo[] { return this.store.badges; }
+  public get stepsWalked(): number { return this.store.stepsWalked; }
+  public get creaturesCaught(): number { return this.store.creaturesCaught; }
+  public get trainerProfile(): TrainerProfile { return this.store.trainerProfile; }
 
-  public badges: BadgeInfo[] = [
-    { id: 'flame', name: 'Flame Crest', zone: 'Main Gate', earned: true },
-    { id: 'tide', name: 'Tide Drop', zone: 'Fountain Lawn', earned: true },
-    { id: 'leaf', name: 'Leaf Star', zone: 'Botanical Park', earned: false },
-    { id: 'spark', name: 'Spark Burst', zone: 'Tech Block', earned: false },
-    { id: 'stone', name: 'Stone Shield', zone: 'Hostel Quad', earned: false },
-    { id: 'gale', name: 'Gale Prism', zone: 'Sports Ground', earned: false },
-    { id: 'frost', name: 'Frost Core', zone: 'Library Wing', earned: false },
-    { id: 'crown', name: 'Apex Crest', zone: 'Auditorium', earned: false },
-  ];
+  private get battleEnemy(): MonInstance | null { return this.store.battleEnemy; }
+  private get battleMode(): 'root' | 'fight' | 'busy' { return this.store.battleMode; }
+  private set battleMode(mode: 'root' | 'fight' | 'busy') { this.store.setBattleMode(mode); }
+  private get battleMessage(): string { return this.store.battleMessage; }
+  private set battleMessage(msg: string) { this.store.setBattleMessage(msg); }
 
-  public stepsWalked = 0;
-  public creaturesCaught = 3;
-  public trainerProfile: TrainerProfile = createDefaultProfile({ hasCompletedOnboarding: true });
   private bakedCardDataUrl: string | null = null;
 
-  private activeModal: 'party' | 'bag' | 'trainer' | null = null;
+  private activeModal: ActiveModal = null;
   private partyContext: PartyContext = 'overworld';
   private partyReturnToBag = false;
   private forcedBattleSwitch = false;
   private bagOpenedFromBattle = false;
   private bagPocket: BagPocket = 'items';
-  private selectedBagSlug: string = 'potion';
+  private selectedBagSlug = 'potion';
   private pendingItemSlug: string | null = null;
 
-  private battleEnemy: MonInstance | null = null;
-  private battleMode: 'root' | 'fight' | 'busy' = 'root';
-  private battleMessage = '';
-  private battleTurn = 1;
+  private selectedPartyIdx = 0;
+  private summaryMonIdx = 0;
+  private summaryPage: SummaryPage = 'info';
+  private summaryMoveIdx = 0;
+  private selectedMartSlug = 'poke_ball';
+
   private selectedMoveIdx = 0;
-  private activeParticleTag: string | null = null;
-  private activeBallSlug: string | null = null;
+  private isAnimatingBattle = false;
+  private activeTrainerBadgeId: string | null = null;
 
   constructor(
     rootContainer: HTMLElement,
     private readonly engine: FireRedEngine,
-    private readonly callbacks: HudCallbacks
+    private readonly callbacks: HudCallbacks,
+    scheduler?: Scheduler,
+    storage: StorageAdapter = localStorageAdapter
   ) {
-    const starter1 = this.engine.createMon('charmander', 8);
-    const starter2 = this.engine.createMon('pikachu', 6);
-    const starter3 = this.engine.createMon('squirtle', 5);
-    starter3.status = 'psn';
-    this.party = [starter1, starter2, starter3];
+    this.storage = storage;
+    this.store = new GameStore(createDefaultProfile({ hasCompletedOnboarding: true }), engine.db, engine.rng);
+    const saved = parseGameState(this.storage.getItem(SAVE_STORAGE_KEY));
+    if (saved) {
+      this.store.hydrate(saved);
+    }
 
+    this.animations = new AnimationQueue(scheduler);
     this.layer = document.createElement('div');
     this.layer.className = 'firered-hud-layer';
     this.layer.innerHTML = `
@@ -164,14 +183,35 @@ export class GameHud {
     this.modalBody = this.layer.querySelector('#fr-modal-body')!;
     this.battleOverlay = this.layer.querySelector('#fr-battle-overlay')!;
 
-    this.layer.querySelector('#fr-btn-party')!.addEventListener('click', () => this.openModal('party'));
-    this.layer.querySelector('#fr-btn-bag')!.addEventListener('click', () => this.openBag(false));
-    this.layer.querySelector('#fr-btn-trainer')!.addEventListener('click', () => this.openModal('trainer'));
+    this.battleRenderer = new BattleStageRenderer(this.battleOverlay, engine.db, this.sound, scheduler, {
+      onCommand: (cmd) => this.handleBattleCommand(cmd),
+      onMoveClick: (idx) => void this.handleBattleMove(idx),
+      onMoveHover: (idx) => {
+        this.selectedMoveIdx = idx;
+      },
+    });
+
+    this.layer.querySelector('#fr-btn-party')!.addEventListener('click', () => {
+      this.sound.playSfx('ui_confirm');
+      this.openModal('party');
+    });
+    this.layer.querySelector('#fr-btn-bag')!.addEventListener('click', () => {
+      this.sound.playSfx('ui_confirm');
+      this.openBag(false);
+    });
+    this.layer.querySelector('#fr-btn-trainer')!.addEventListener('click', () => {
+      this.sound.playSfx('ui_confirm');
+      this.openModal('trainer');
+    });
     this.modalOverlay.addEventListener('click', (e) => {
       if (e.target === this.modalOverlay && !this.forcedBattleSwitch) {
         this.closeModal();
       }
     });
+  }
+
+  private saveProgress(): void {
+    this.storage.setItem(SAVE_STORAGE_KEY, serializeGameState(this.store.state));
   }
 
   public bindCompassAction(handler: () => void): void {
@@ -192,11 +232,44 @@ export class GameHud {
 
   public updateZoneBanner(zoneName: string, row: number, col: number, facing: Direction): void {
     this.zoneTitleEl.textContent = zoneName.toUpperCase();
-    this.zoneSubEl.textContent = `GRID (${row}, ${col}) · ${facing.toUpperCase()}`;
+    const repelTag = this.store.repelSteps > 0 ? ` · REPEL ${this.store.repelSteps}` : '';
+    this.zoneSubEl.textContent = `GRID (${row}, ${col}) · ${facing.toUpperCase()}${repelTag}`;
   }
 
-  public recordStep(): void {
-    this.stepsWalked += 1;
+  public recordStep(): { repelExpired: boolean; poisonFainted: string[] } {
+    const res = this.store.recordStep();
+    if (res.repelExpired) {
+      this.callbacks.onToast("REPEL's effect wore off!", 2200);
+    }
+    if (res.poisonFainted.length > 0) {
+      this.callbacks.onToast(`${res.poisonFainted.join(', ')} fainted from poison!`, 2600);
+      if (this.store.party.every((m) => m.hp <= 0)) {
+        this.store.healParty(false);
+        this.callbacks.onToast('All POKéMON fainted! Rushed back to PokéCenter!', 3000);
+      }
+    }
+    if (this.store.stepsWalked % 10 === 0) {
+      this.saveProgress();
+    }
+    return res;
+  }
+
+  /** Authentic FireRed tall grass step check honoring Repel, Cleanse Tag, Illuminate & Stench. */
+  public checkGrassEncounterStep(inTallGrass: boolean): boolean {
+    if (!inTallGrass || this.isOverlayOpen()) return false;
+    const triggered = this.encounterTracker.shouldTrigger(
+      20,
+      this.store.activeLead,
+      this.store.repelSteps > 0,
+      this.engine.rng
+    );
+    if (!triggered) return false;
+    const candidate = this.engine.rollWildEncounter('MAP_ROUTE1');
+    if (!isWildAllowedByRepel(this.store.party, candidate.level, this.store.repelSteps)) {
+      return false;
+    }
+    this.startWildEncounter(candidate.species, candidate.level, 'longgrass');
+    return true;
   }
 
   public isDialogueOpen(): boolean {
@@ -214,74 +287,89 @@ export class GameHud {
   public showDialogue(text: string, buttons: Array<{ label: string; primary?: boolean; onClick: () => void }> = []): void {
     this.dialogueTextEl.textContent = text;
     this.dialogueActionsEl.innerHTML = '';
-    for (const b of buttons) {
+    const dialogueButtons = buttons.length > 0
+      ? buttons
+      : [{ label: 'CLOSE', primary: true, onClick: () => this.closeDialogue() }];
+    for (const b of dialogueButtons) {
       const el = document.createElement('button');
       el.className = b.primary ? 'fr-cmd-btn primary' : 'fr-cmd-btn';
       el.textContent = b.label;
       el.addEventListener('click', b.onClick);
       this.dialogueActionsEl.appendChild(el);
     }
-    if (buttons.length === 0) {
-      const okBtn = document.createElement('button');
-      okBtn.className = 'fr-cmd-btn primary';
-      okBtn.textContent = 'CLOSE';
-      okBtn.addEventListener('click', () => this.closeDialogue());
-      this.dialogueActionsEl.appendChild(okBtn);
-    }
     this.dialogueBox.classList.add('visible');
+  }
+
+  private dismissDialogueButton(label: string): { label: string; onClick: () => void } {
+    return { label, onClick: () => this.closeDialogue() };
   }
 
   public interactDoor(bldg: BuildingSpec): void {
     if (bldg.kind === 'pokecenter') {
-      this.showDialogue(`Welcome to ${bldg.name}! Shall we restore your team to full HP?`, [
+      this.showDialogue(`Welcome to ${bldg.name}! How may we assist your team today?`, [
         {
           label: 'HEAL TEAM',
           primary: true,
           onClick: () => {
-            this.party.forEach((m) => {
-              m.hp = m.maxHp;
-              m.status = 'ok';
-              m.moves.forEach((mv) => {
-                mv.pp = mv.maxPp;
-              });
-            });
+            this.store.healParty(true);
+            this.sound.playSfx('ui_heal');
+            this.saveProgress();
             this.closeDialogue();
             this.callbacks.onToast('Team restored to full HP, PP & status cured!', 2400);
           },
         },
-        { label: 'CANCEL', onClick: () => this.closeDialogue() },
+        {
+          label: "BILL'S PC",
+          onClick: () => {
+            this.closeDialogue();
+            this.openModal('pc');
+          },
+        },
+        this.dismissDialogueButton('CANCEL'),
       ]);
       return;
     }
 
     if (bldg.kind === 'pokemart') {
-      this.showDialogue(`Welcome to ${bldg.name}! Claim campus event supplies?`, [
+      this.showDialogue(`Welcome to ${bldg.name}! Browse FireRed Mart supplies or claim event stock?`, [
         {
-          label: 'RESTOCK +3',
+          label: 'SHOP MART',
           primary: true,
           onClick: () => {
-            this.bag.capsules.poke_ball += 2;
-            this.bag.items.potion += 1;
+            this.closeDialogue();
+            this.openModal('mart');
+          },
+        },
+        {
+          label: 'FREE +3',
+          onClick: () => {
+            this.store.restock();
+            this.saveProgress();
             this.closeDialogue();
             this.callbacks.onToast('Received +2 Poké Balls & +1 Potion!', 2400);
           },
         },
-        { label: 'LEAVE', onClick: () => this.closeDialogue() },
+        this.dismissDialogueButton('LEAVE'),
       ]);
       return;
     }
 
     if (bldg.kind.includes('gym')) {
-      this.showDialogue(`${bldg.name} — Campus Gym Arena! Ready to spar with the Gym Challenger?`, [
+      const nextChallenge =
+        GYM_CHALLENGERS.find((g) => !this.store.badges.find((b) => b.id === g.badgeId)?.earned) ??
+        GYM_CHALLENGERS[0];
+      const trainer = this.engine.db.trainers?.[nextChallenge.slug];
+      const trainerLabel = trainer ? `${trainer.class} ${trainer.name}` : 'Gym Challenger';
+      this.showDialogue(`${bldg.name} — Challenge ${trainerLabel}?`, [
         {
-          label: 'BATTLE TEST',
+          label: 'CHALLENGE',
           primary: true,
           onClick: () => {
             this.closeDialogue();
-            this.startWildEncounter('pikachu', 9);
+            this.startTrainerBattle(nextChallenge.slug, 'building', nextChallenge.badgeId);
           },
         },
-        { label: 'CLOSE', onClick: () => this.closeDialogue() },
+        this.dismissDialogueButton('CLOSE'),
       ]);
       return;
     }
@@ -308,41 +396,49 @@ export class GameHud {
     this.pendingItemSlug = opts?.itemSlug ?? null;
     this.partyReturnToBag = Boolean(opts?.returnToBag);
     this.forcedBattleSwitch = Boolean(opts?.forced);
+    this.selectedPartyIdx = 0;
     this.activeModal = 'party';
     this.modalOverlay.classList.add('visible');
     this.renderModal();
   }
 
+  public openSummaryScreen(partyIdx: number, page: SummaryPage = 'info'): void {
+    if (!this.party[partyIdx]) return;
+    this.summaryMonIdx = partyIdx;
+    this.summaryPage = page;
+    this.summaryMoveIdx = 0;
+    this.activeModal = 'summary';
+    this.modalOverlay.classList.add('visible');
+    const mon = this.party[partyIdx];
+    void this.sound.playCry(this.engine.db, mon.species, { mode: 'normal' });
+    this.renderModal();
+  }
+
   public setTrainerProfile(profile: TrainerProfile, baked?: BakedCharacterOutput | null, updateStarter = false): void {
-    this.trainerProfile = structuredClone(profile);
+    this.store.setTrainerProfile(profile);
     if (baked) {
       this.bakedCardDataUrl = baked.cardDataUrl;
     }
     if (updateStarter && this.party.length > 0) {
-      const targetStarter: StarterSlug = profile.starterSpecies;
-      if (this.party[0].species !== targetStarter) {
-        const existingIdx = this.party.findIndex((m) => m.species === targetStarter);
-        if (existingIdx > 0) {
-          const picked = this.party[existingIdx];
-          this.party[existingIdx] = this.party[0];
-          this.party[0] = picked;
-        } else {
-          this.party[0] = this.engine.createMon(targetStarter, 5);
-        }
-      }
+      this.store.syncStarter(profile.starterSpecies as StarterSlug);
     }
+    this.saveProgress();
     if (this.activeModal === 'trainer') {
       this.renderModal();
     }
   }
 
-  public openModal(kind: 'party' | 'bag' | 'trainer'): void {
+  public openModal(kind: Exclude<ActiveModal, null>): void {
     if (kind === 'bag') {
       this.openBag(false);
       return;
     }
     if (kind === 'party') {
       this.openPartyScreen('overworld');
+      return;
+    }
+    if (kind === 'summary') {
+      this.openSummaryScreen(0);
       return;
     }
     this.closeDialogue();
@@ -363,55 +459,15 @@ export class GameHud {
     this.modalOverlay.classList.remove('visible');
   }
 
-  private getPocketEntries(pocket: BagPocket): Array<{ slug: string; name: string; count: number; desc: string; icon: string; kind: BagPocket }> {
-    const dbItems = this.engine.db.items ?? {};
-    if (pocket === 'items') {
-      const slugs: Array<keyof BagInventory['items']> = ['potion', 'soda_pop', 'full_restore', 'revive'];
-      return slugs.map((slug) => {
-        const rec = dbItems[slug];
-        const fallbackDesc =
-          slug === 'potion'
-            ? 'Restores 20 HP to one Pokémon.'
-            : slug === 'soda_pop'
-              ? 'Restores 60 HP to one Pokémon.'
-              : slug === 'full_restore'
-                ? 'Restores full HP and cures any status.'
-                : 'Revives a fainted Pokémon to half HP.';
-        return {
-          slug,
-          name: rec?.name ?? slug.replace('_', ' ').toUpperCase(),
-          count: this.bag.items[slug],
-          desc: rec?.description || fallbackDesc,
-          icon: `/assets/ui/items/${slug}.png`,
-          kind: 'items',
-        };
-      });
-    }
-    if (pocket === 'balls') {
-      const slugs: Array<keyof BagInventory['capsules']> = ['poke_ball', 'great_ball', 'ultra_ball', 'master_ball'];
-      return slugs.map((slug) => {
-        const rec = dbItems[slug];
-        return {
-          slug,
-          name: rec?.name ?? slug.replace('_', ' ').toUpperCase(),
-          count: this.bag.capsules[slug],
-          desc: rec?.description || 'A device used for catching wild Pokémon.',
-          icon: `/assets/ui/items/${slug}.png`,
-          kind: 'balls',
-        };
-      });
-    }
-    return this.bag.keyItems.map((slug) => {
-      const rec = dbItems[slug];
-      return {
-        slug,
-        name: rec?.name ?? slug.replace('_', ' ').toUpperCase(),
-        count: 1,
-        desc: rec?.description || 'A handy explorer tool for campus routes.',
-        icon: rec?.hasIcon ? `/assets/ui/items/${slug}.png` : '/assets/ui/items/bag_male.png',
-        kind: 'key',
-      };
-    });
+  private returnToBag(): void {
+    this.activeModal = 'bag';
+    this.pendingItemSlug = null;
+    this.partyReturnToBag = false;
+    this.renderModal();
+  }
+
+  private getPocketEntries(pocket: BagPocket): BagEntry[] {
+    return buildPocketEntries(this.engine.db, this.bag, pocket);
   }
 
   private renderModal(): void {
@@ -420,72 +476,39 @@ export class GameHud {
     if (this.activeModal === 'party') {
       const isItemUse = this.partyContext === 'bag-item' && this.pendingItemSlug;
       const isBattleSwitch = this.partyContext === 'battle-switch';
-      const pendingRec = isItemUse ? this.engine.db.items?.[this.pendingItemSlug!] : undefined;
-      const pendingName = pendingRec?.name ?? this.pendingItemSlug?.replace('_', ' ').toUpperCase() ?? 'ITEM';
+      const pendingName = itemDisplayName(this.engine.db, isItemUse ? this.pendingItemSlug : null);
       const promptText = isItemUse
         ? `Use ${pendingName} on which POKéMON?`
         : isBattleSwitch
           ? 'Choose a POKéMON to send out.'
-          : 'Choose a POKéMON. · Tap to make LEAD.';
+          : 'Tap card: SUMMARY · Tap again: MAKE LEAD.';
 
-      this.modalBody.innerHTML = `
-        <div class="fr-party-screen">
-          <div class="fr-party-header">
-            <span>POKéMON PARTY (${this.party.length}/6)</span>
-            ${this.forcedBattleSwitch ? '' : '<button class="fr-pill-btn-mini" id="fr-modal-close">CLOSE [B]</button>'}
-          </div>
-          <div class="fr-party-list v2">
-            ${this.party
-              .map((m, idx) => {
-                const hpPct = Math.max(0, Math.min(100, Math.round((m.hp / m.maxHp) * 100)));
-                const hpCls = m.hp <= 0 ? 'red' : hpPct < 25 ? 'red' : hpPct < 55 ? 'yellow' : 'green';
-                const isLead = idx === 0;
-                const slotBg =
-                  m.hp <= 0
-                    ? '/assets/ui/v2/ui_party_slot_fainted.png'
-                    : isLead
-                      ? '/assets/ui/v2/ui_party_slot_lead.png'
-                      : '/assets/ui/v2/ui_party_slot_normal.png';
-                const genderIcon = m.gender === '-' ? '' : m.gender === 'M' ? '♂' : '♀';
-                const iconCadence =
-                  m.hp <= 0 ? 'still' : hpPct > 50 ? 'fast' : hpPct > 25 ? 'medium-fast' : hpPct > 12 ? 'medium-slow' : 'slow';
-                return `
-                  <div class="fr-party-card v2 ${isLead ? 'lead' : ''} ${m.hp <= 0 ? 'fainted' : ''}" data-party-idx="${idx}" style="background-image:url('${slotBg}')">
-                    <span class="fr-party-icon-window ${iconCadence}" aria-hidden="true"><img class="fr-party-mon-icon" src="/assets/ui/pokemon/${m.species}_icon_sheet.png" alt="" /></span>
-                    <div class="fr-party-meta v2">
-                      <div class="fr-party-row1">
-                        <span class="fr-party-name">${m.name}</span>
-                        <span class="fr-party-lvl">Lv${m.level} ${genderIcon}</span>
-                        ${m.status !== 'ok' ? `<img class="fr-status-pill" src="/assets/ui/ui_status_${m.status}.png" alt="${m.status}" />` : ''}
-                        ${isLead ? '<span class="fr-lead-tag">LEAD</span>' : ''}
-                      </div>
-                      <div class="fr-party-row2 v2">
-                        <div class="fr-bar-track v2"><div class="fr-bar-fill ${hpCls}" style="width:${hpPct}%"></div></div>
-                        <span class="fr-hp-num">${m.hp}/${m.maxHp}</span>
-                      </div>
-                    </div>
-                  </div>
-                `;
-              })
-              .join('')}
-          </div>
-          <div class="fr-party-footer">
-            <div class="fr-party-prompt">${promptText}</div>
-            ${
-              this.forcedBattleSwitch
-                ? ''
-                : `<button class="fr-party-cancel" id="fr-party-cancel">${isItemUse ? 'BACK' : 'CANCEL'}</button>`
-            }
-          </div>
-        </div>
-      `;
+      this.modalBody.innerHTML = partyModalHtml({
+        party: this.party,
+        promptText,
+        showClose: !this.forcedBattleSwitch,
+        showCancel: !this.forcedBattleSwitch,
+        cancelLabel: isItemUse ? 'BACK' : 'CANCEL',
+      });
+
+      if (this.partyContext === 'overworld') {
+        const footer = this.modalBody.querySelector('.fr-party-footer');
+        if (footer) {
+          const sumBtn = document.createElement('button');
+          sumBtn.className = 'fr-cmd-btn primary';
+          sumBtn.textContent = 'SUMMARY';
+          sumBtn.addEventListener('click', () => {
+            this.sound.playSfx('ui_confirm');
+            this.openSummaryScreen(this.selectedPartyIdx);
+          });
+          footer.insertBefore(sumBtn, footer.querySelector('#fr-party-cancel'));
+        }
+      }
 
       const returnOrClose = () => {
+        this.sound.playSfx('ui_cancel');
         if (this.partyContext === 'bag-item' || this.partyReturnToBag) {
-          this.activeModal = 'bag';
-          this.pendingItemSlug = null;
-          this.partyReturnToBag = false;
-          this.renderModal();
+          this.returnToBag();
         } else {
           this.closeModal();
         }
@@ -502,32 +525,25 @@ export class GameHud {
 
           // Mode 1: Apply Bag item to chosen party member
           if (this.partyContext === 'bag-item' && this.pendingItemSlug) {
-            const slug = this.pendingItemSlug as keyof BagInventory['items'];
+            const slug = this.pendingItemSlug;
             if ((this.bag.items[slug] ?? 0) <= 0) {
               this.callbacks.onToast('Out of that item!');
               return;
             }
-            const res = this.engine.applyItemToMon(picked, slug);
+            if (this.bagOpenedFromBattle && this.battleEnemy) {
+              this.closeModal();
+              void this.runBattleTurn({ kind: 'item', itemSlug: slug, partyIdx: i });
+              return;
+            }
+            const res = this.store.useItemOnPartyMember(slug, i);
             if (!res.used) {
               this.callbacks.onToast(res.message);
               return;
             }
-            this.bag.items[slug] -= 1;
+            this.sound.playSfx(res.evolvedFrom ? 'level_up' : 'ui_heal');
+            this.saveProgress();
             this.callbacks.onToast(res.message);
-
-            if (this.bagOpenedFromBattle && this.battleEnemy) {
-              this.closeModal();
-              this.battleMessage = res.message;
-              this.battleMode = 'busy';
-              this.renderBattle();
-              window.setTimeout(() => this.enemyCounterTurn(), 650);
-            } else {
-              // Re-open the Bag interface immediately after using the item in overworld
-              this.activeModal = 'bag';
-              this.pendingItemSlug = null;
-              this.partyReturnToBag = false;
-              this.renderModal();
-            }
+            this.returnToBag();
             return;
           }
 
@@ -542,30 +558,85 @@ export class GameHud {
               return;
             }
             const wasForced = this.forcedBattleSwitch;
-            this.party.splice(i, 1);
-            this.party.unshift(picked);
-            picked.statStages = defaultStatStages();
             this.closeModal();
-            this.battleMessage = `Go! ${picked.name}!`;
             if (wasForced) {
-              this.battleMode = 'root';
-              this.renderBattle();
+              const events = this.store.sendOutPlayerReplacement(i);
+              void this.playAndUnlock(events);
             } else {
-              this.battleMode = 'busy';
-              this.renderBattle();
-              window.setTimeout(() => this.enemyCounterTurn(), 650);
+              void this.runBattleTurn({ kind: 'switch', partyIdx: i });
             }
             return;
           }
 
-          // Mode 3: Overworld lead reorder
-          if (i > 0) {
-            this.party.splice(i, 1);
-            this.party.unshift(picked);
+          // Mode 3: Overworld select -> Summary or second tap -> Make Lead
+          if (this.selectedPartyIdx !== i) {
+            this.selectedPartyIdx = i;
+            this.sound.playSfx('ui_cursor');
+            this.modalBody.querySelectorAll('.fr-party-card').forEach((el, idx) => {
+              el.classList.toggle('selected', idx === i);
+            });
+            const promptEl = this.modalBody.querySelector('.fr-party-prompt');
+            if (promptEl) promptEl.textContent = `${picked.name}: Tap SUMMARY or tap again to MAKE LEAD.`;
+            return;
+          }
+
+          if (this.store.reorderLead(i)) {
+            this.selectedPartyIdx = 0;
+            this.sound.playSfx('ui_confirm');
+            this.saveProgress();
             this.callbacks.onToast(`${picked.name} set as Lead Creature!`, 1800);
             this.renderModal();
+          } else {
+            this.openSummaryScreen(i);
           }
         });
+      });
+      return;
+    }
+
+    if (this.activeModal === 'summary') {
+      const mon = this.party[this.summaryMonIdx] ?? this.party[0];
+      const sp = this.engine.getSpecies(mon.species);
+      const ab = this.engine.data.getAbility(mon.ability);
+      const nextExp = getExpForLevel(this.engine.db, mon.species, Math.min(100, mon.level + 1));
+      const expToNext = mon.level >= 100 ? 0 : Math.max(0, nextExp - mon.exp);
+      this.modalBody.innerHTML = summaryModalHtml({
+        mon,
+        page: this.summaryPage,
+        dexId: sp?.pokedex?.dexId ?? sp?.id ?? 1,
+        typeNames:
+          mon.types[0] === mon.types[1]
+            ? [this.engine.getTypeName(mon.types[0])]
+            : [this.engine.getTypeName(mon.types[0]), this.engine.getTypeName(mon.types[1])],
+        natureName: this.engine.db.natures[mon.nature]?.name ?? 'HARDY',
+        abilityName: ab?.name ?? 'NONE',
+        abilityDesc: ab?.description ?? '',
+        expToNext,
+        expPct: getExpProgressPct(this.engine.db, mon),
+        trainerName: this.trainerProfile.name,
+        trainerIdNo: this.trainerProfile.trainerIdNo,
+        heldItemName: mon.heldItem ? itemDisplayName(this.engine.db, mon.heldItem) : 'NONE',
+        selectedMoveIdx: this.summaryMoveIdx,
+        moveDescriptions: mon.moves.map((m) => this.engine.db.moves[String(m.moveId)]?.description ?? ''),
+      });
+
+      this.modalBody.querySelectorAll<HTMLButtonElement>('[data-sum-page]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.sound.playSfx('ui_cursor');
+          this.summaryPage = btn.dataset.sumPage as SummaryPage;
+          this.renderModal();
+        });
+      });
+      this.modalBody.querySelectorAll<HTMLButtonElement>('[data-sum-move]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.sound.playSfx('ui_cursor');
+          this.summaryMoveIdx = Number(btn.dataset.sumMove);
+          this.renderModal();
+        });
+      });
+      this.modalBody.querySelector('#fr-sum-back')?.addEventListener('click', () => {
+        this.sound.playSfx('ui_cancel');
+        this.openPartyScreen('overworld');
       });
       return;
     }
@@ -576,74 +647,48 @@ export class GameHud {
         this.selectedBagSlug = entries[0]?.slug ?? '';
       }
       const activeEntry = entries.find((e) => e.slug === this.selectedBagSlug) ?? entries[0];
-      const pocketImg = `/assets/ui/v2/ui_bag_pocket_${this.bagPocket}.png`;
+      const activeRec = activeEntry ? this.engine.db.items[activeEntry.slug] : undefined;
+      const isOverworldBlocked =
+        !this.bagOpenedFromBattle && Boolean(activeRec?.battleBoost || activeEntry?.slug === 'poke_doll');
+      const isBattleBlocked =
+        this.bagOpenedFromBattle &&
+        Boolean(activeRec && (activeRec.levelUp || activeRec.evoStone || activeRec.repelSteps || activeRec.sacredAsh));
+
       const canUseInContext =
-        activeEntry &&
-        activeEntry.count > 0 &&
-        (activeEntry.kind === 'items' || (activeEntry.kind === 'balls' && this.bagOpenedFromBattle));
+        Boolean(activeEntry && activeEntry.count > 0) &&
+        !isOverworldBlocked &&
+        !isBattleBlocked &&
+        (activeEntry?.kind === 'items' || (activeEntry?.kind === 'balls' && this.bagOpenedFromBattle && !this.store.battle?.isTrainer));
+
       const useLabel =
         activeEntry?.kind === 'balls'
           ? this.bagOpenedFromBattle
-            ? 'THROW'
+            ? this.store.battle?.isTrainer
+              ? 'TRAINER'
+              : 'THROW'
             : 'BATTLE ONLY'
           : activeEntry?.kind === 'key'
             ? 'CHECK'
-            : 'USE';
+            : isOverworldBlocked
+              ? 'BATTLE ONLY'
+              : 'USE';
 
-      this.modalBody.innerHTML = `
-        <div class="fr-bag-shell">
-          <div class="fr-bag-topframe">
-            <div class="fr-bag-header">
-              <span>ADVENTURE BAG</span>
-              <button class="fr-pill-btn-mini" id="fr-modal-close">CLOSE [B]</button>
-            </div>
-            <div class="fr-bag-columns">
-              <div class="fr-bag-sidebar">
-                <img class="fr-bag-backpack" src="${pocketImg}" alt="Bag" />
-                <div class="fr-bag-tabs">
-                  <button class="fr-bag-tab ${this.bagPocket === 'items' ? 'active' : ''}" data-pocket="items">ITEMS</button>
-                  <button class="fr-bag-tab ${this.bagPocket === 'balls' ? 'active' : ''}" data-pocket="balls">POKé BALLS</button>
-                  <button class="fr-bag-tab ${this.bagPocket === 'key' ? 'active' : ''}" data-pocket="key">KEY ITEMS</button>
-                </div>
-                <div class="fr-bag-dots" aria-hidden="true">
-                  <span class="${this.bagPocket === 'items' ? 'active' : ''}"></span>
-                  <span class="${this.bagPocket === 'balls' ? 'active' : ''}"></span>
-                  <span class="${this.bagPocket === 'key' ? 'active' : ''}"></span>
-                </div>
-              </div>
-              <div class="fr-bag-list">
-                ${entries
-                  .map(
-                    (item) => `
-                  <button class="fr-bag-row ${item.slug === activeEntry?.slug ? 'selected' : ''} ${item.count <= 0 ? 'empty' : ''}" data-bag-slug="${item.slug}">
-                    <span class="fr-bag-row-left">
-                      <img src="${item.icon}" alt="" />
-                      <span>${item.name}</span>
-                    </span>
-                    <span class="fr-bag-qty">${item.kind === 'key' ? 'KEY' : `x${item.count}`}</span>
-                  </button>
-                `
-                  )
-                  .join('')}
-              </div>
-            </div>
-          </div>
-          <div class="fr-bag-footer">
-            <div class="fr-bag-footer-icon">
-              ${activeEntry ? `<img src="${activeEntry.icon}" alt="" />` : ''}
-            </div>
-            <div class="fr-bag-footer-text">${activeEntry?.desc ?? 'Choose an item from your Adventure Bag.'}</div>
-            <div class="fr-bag-footer-actions">
-              <button class="fr-cmd-btn primary" id="fr-bag-use-selected" ${canUseInContext || activeEntry?.kind === 'key' ? '' : 'disabled'}>${useLabel}</button>
-            </div>
-          </div>
-        </div>
-      `;
+      this.modalBody.innerHTML = bagModalHtml({
+        pocket: this.bagPocket,
+        entries,
+        selectedSlug: this.selectedBagSlug,
+        canUseInContext,
+        useLabel,
+      });
 
-      this.modalBody.querySelector('#fr-modal-close')!.addEventListener('click', () => this.closeModal());
+      this.modalBody.querySelector('#fr-modal-close')!.addEventListener('click', () => {
+        this.sound.playSfx('ui_cancel');
+        this.closeModal();
+      });
 
       this.modalBody.querySelectorAll<HTMLButtonElement>('[data-pocket]').forEach((btn) => {
         btn.addEventListener('click', () => {
+          this.sound.playSfx('ui_cursor');
           this.bagPocket = btn.dataset.pocket as BagPocket;
           const first = this.getPocketEntries(this.bagPocket)[0];
           this.selectedBagSlug = first?.slug ?? '';
@@ -667,10 +712,54 @@ export class GameHud {
             this.callbacks.onToast('Save Capture Balls for wild encounters!');
             return;
           }
-          this.throwBallInBattle(entry.slug as keyof BagInventory['capsules']);
+          if (this.store.battle?.isTrainer) {
+            this.callbacks.onToast("The TRAINER blocked the BALL! Don't be a thief!");
+            return;
+          }
+          this.throwBallInBattle(entry.slug);
           return;
         }
-        // Healing / status / revive item -> open Party Selection interface
+        const itemRec = this.engine.db.items[entry.slug];
+        if (itemRec?.repelSteps && itemRec.repelSteps > 0) {
+          if (this.bagOpenedFromBattle) {
+            this.callbacks.onToast("Can't use REPEL in battle!");
+            return;
+          }
+          const repRes = this.store.activateRepel(entry.slug);
+          this.callbacks.onToast(repRes.message, 2200);
+          this.saveProgress();
+          this.renderModal();
+          return;
+        }
+        if (entry.slug === 'poke_doll') {
+          if (!this.bagOpenedFromBattle) {
+            this.callbacks.onToast("OAK: This isn't the time to use that!");
+            return;
+          }
+          this.closeModal();
+          void this.runBattleTurn({ kind: 'item', itemSlug: 'poke_doll', partyIdx: 0 });
+          return;
+        }
+        if (itemRec?.battleBoost) {
+          if (!this.bagOpenedFromBattle) {
+            this.callbacks.onToast("OAK: This isn't the time to use that!");
+            return;
+          }
+          this.closeModal();
+          void this.runBattleTurn({ kind: 'item', itemSlug: entry.slug, partyIdx: 0 });
+          return;
+        }
+        if (itemRec?.sacredAsh) {
+          if (this.bagOpenedFromBattle) {
+            this.callbacks.onToast("Can't use SACRED ASH in battle!");
+            return;
+          }
+          const ashRes = this.store.useItemOnPartyMember(entry.slug, 0);
+          this.callbacks.onToast(ashRes.message);
+          this.saveProgress();
+          this.renderModal();
+          return;
+        }
         this.openPartyScreen('bag-item', { itemSlug: entry.slug, returnToBag: !this.bagOpenedFromBattle });
       };
 
@@ -680,6 +769,7 @@ export class GameHud {
           if (this.selectedBagSlug === slug) {
             triggerSelectedItem(slug);
           } else {
+            this.sound.playSfx('ui_cursor');
             this.selectedBagSlug = slug;
             this.renderModal();
           }
@@ -692,46 +782,87 @@ export class GameHud {
       return;
     }
 
+    if (this.activeModal === 'mart') {
+      const entries = POKEMART_STOCK.map((st) => {
+        const rec = this.engine.db.items[st.slug];
+        const owned = st.pocket === 'balls' ? (this.bag.capsules[st.slug] ?? 0) : (this.bag.items[st.slug] ?? 0);
+        return {
+          slug: st.slug,
+          name: rec?.name ?? st.slug.toUpperCase(),
+          price: st.price,
+          desc: rec?.description ?? '',
+          icon: `/assets/ui/items/${st.slug}.png`,
+          owned,
+        };
+      });
+      this.modalBody.innerHTML = martModalHtml({
+        money: this.store.money,
+        selectedSlug: this.selectedMartSlug,
+        entries,
+      });
+      this.modalBody.querySelector('#fr-modal-close')?.addEventListener('click', () => {
+        this.sound.playSfx('ui_cancel');
+        this.closeModal();
+      });
+      this.modalBody.querySelectorAll<HTMLButtonElement>('[data-mart-slug]').forEach((row) => {
+        row.addEventListener('click', () => {
+          this.sound.playSfx('ui_cursor');
+          this.selectedMartSlug = row.dataset.martSlug ?? 'poke_ball';
+          this.renderModal();
+        });
+      });
+      this.modalBody.querySelector('#fr-mart-buy')?.addEventListener('click', () => {
+        const stock = POKEMART_STOCK.find((s) => s.slug === this.selectedMartSlug) ?? POKEMART_STOCK[0];
+        const res = this.store.buyMartItem(stock.slug, stock.price, stock.pocket, 1);
+        this.sound.playSfx(res.ok ? 'ui_confirm' : 'ui_cancel');
+        this.callbacks.onToast(res.message, 1800);
+        if (res.ok) this.saveProgress();
+        this.renderModal();
+      });
+      return;
+    }
+
+    if (this.activeModal === 'pc') {
+      this.modalBody.innerHTML = pcBoxModalHtml({
+        party: this.party,
+        box: this.store.pcBox,
+      });
+      this.modalBody.querySelector('#fr-modal-close')?.addEventListener('click', () => this.closeModal());
+      this.modalBody.querySelectorAll<HTMLButtonElement>('[data-pc-deposit]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const idx = Number(btn.dataset.pcDeposit);
+          if (this.store.depositToBox(idx)) {
+            this.sound.playSfx('ui_confirm');
+            this.saveProgress();
+            this.renderModal();
+          }
+        });
+      });
+      this.modalBody.querySelectorAll<HTMLButtonElement>('[data-pc-withdraw]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const idx = Number(btn.dataset.pcWithdraw);
+          if (this.store.withdrawFromBox(idx)) {
+            this.sound.playSfx('ui_confirm');
+            this.saveProgress();
+            this.renderModal();
+          }
+        });
+      });
+      return;
+    }
+
     if (this.activeModal === 'trainer') {
       const earnedCount = this.badges.filter((b) => b.earned).length;
       const preset = ARCHETYPE_PRESETS[this.trainerProfile.archetype] ?? ARCHETYPE_PRESETS.ace;
       const cardImgSrc = this.bakedCardDataUrl ?? preset.cardUrl;
-      this.modalBody.innerHTML = `
-        <div class="fr-trainer-card-shell">
-          <div class="fr-trainer-head">
-            <span>TRAINER CARD</span>
-            <div class="fr-trainer-head-btns">
-              <button class="fr-pill-btn-mini" id="fr-open-customizer">STYLE ✎</button>
-              <button class="fr-pill-btn-mini" id="fr-modal-close">CLOSE [B]</button>
-            </div>
-          </div>
-          <div class="fr-trainer-body">
-            <div class="fr-trainer-left">
-              <div class="fr-trainer-idno">IDNo. ${this.trainerProfile.trainerIdNo}</div>
-              <div class="fr-trainer-row"><span>NAME: ${this.trainerProfile.name}</span><strong>${this.trainerProfile.title}</strong></div>
-              <div class="fr-trainer-row"><span>CAUGHT:</span><strong>${this.creaturesCaught} SPECIES</strong></div>
-              <div class="fr-trainer-row"><span>STEPS:</span><strong>${this.stepsWalked}</strong></div>
-              <div class="fr-trainer-row"><span>BADGES:</span><strong>${earnedCount} / 8</strong></div>
-            </div>
-            <div class="fr-trainer-portrait">
-              <img src="${cardImgSrc}" alt="Trainer ${this.trainerProfile.name}" style="image-rendering:pixelated;" />
-            </div>
-          </div>
-          <div class="fr-badges-title">CAMPUS GYM BADGES</div>
-          <div class="fr-badges-grid v2">
-            ${this.badges
-              .map(
-                (b) => `
-              <div class="fr-badge-cell v2 ${b.earned ? 'earned' : 'locked'}" title="${b.name} (${b.zone})">
-                <img src="/assets/ui/ui_badge_${b.id}.png" alt="${b.name}" />
-                <span>${b.name.split(' ')[0]}</span>
-              </div>
-            `
-              )
-              .join('')}
-          </div>
-        </div>
-      `;
+      this.modalBody.innerHTML = trainerModalHtml({
+        profile: this.trainerProfile,
+        badges: this.badges,
+        earnedCount,
+        creaturesCaught: this.creaturesCaught,
+        stepsWalked: this.stepsWalked,
+        cardImgSrc,
+      });
       this.modalBody.querySelector('#fr-open-customizer')?.addEventListener('click', () => {
         this.closeModal();
         this.callbacks.onOpenCustomizer?.();
@@ -740,401 +871,159 @@ export class GameHud {
     }
   }
 
-  private throwBallInBattle(capType: keyof BagInventory['capsules']): void {
-    if (!this.battleEnemy || this.bag.capsules[capType] <= 0) {
+  private throwBallInBattle(capType: string): void {
+    if (!this.battleEnemy) {
       this.callbacks.onToast('Out of those Balls!');
       return;
     }
-    const alreadyOwned = this.party.some((m) => m.species === this.battleEnemy!.species);
-    this.bag.capsules[capType] -= 1;
     this.closeModal();
+    void this.runBattleTurn({ kind: 'ball', ballSlug: capType });
+  }
 
-    const attempt = this.engine.calculateCatchAttempt(this.battleEnemy, capType, {
-      turnCount: this.battleTurn,
-      alreadyOwned,
-    });
+  public startWildEncounter(forcedSpecies?: string, forcedLevel?: number, terrain = 'grass'): void {
+    const started = this.store.beginBattle(forcedSpecies, forcedLevel, terrain);
+    if (!started) return;
+    this.activeTrainerBadgeId = null;
+    this.beginBattlePresentation(started.enemy, started.events ?? [], terrain);
+  }
 
-    if (attempt.caught) {
-      this.creaturesCaught += 1;
-      if (this.party.length < 6) {
-        this.party.push({ ...this.battleEnemy, statStages: defaultStatStages() });
+  public startTrainerBattle(trainerSlug: string, terrain = 'building', badgeId?: string): void {
+    const started = this.store.beginTrainerBattle(trainerSlug, terrain);
+    if (!started) {
+      this.startWildEncounter('pikachu', 12, terrain);
+      return;
+    }
+    this.activeTrainerBadgeId = badgeId ?? null;
+    this.beginBattlePresentation(started.enemy, started.events ?? [], terrain);
+  }
+
+  private beginBattlePresentation(enemy: MonInstance, events: BattleVisualEvent[], terrain: string): void {
+    this.closeModal();
+    this.closeDialogue();
+    this.selectedMoveIdx = 0;
+
+    const lead = this.store.activeLead;
+    const owned =
+      this.store.pokedexCaught.includes(enemy.species) ||
+      this.party.some((m) => m.species === enemy.species);
+
+    this.battleOverlay.classList.add('visible');
+    this.callbacks.onBattleStateChanged(true);
+    this.battleRenderer.mountStage(
+      enemy,
+      lead,
+      owned,
+      terrain,
+      this.trainerProfile.gender,
+      this.battleMessage
+    );
+    void this.playAndUnlock(events);
+  }
+
+  private async playAndUnlock(events: BattleVisualEvent[]): Promise<void> {
+    this.isAnimatingBattle = true;
+    this.battleMode = 'busy';
+    this.battleRenderer.updateBottomPanel('busy', this.battleMessage, this.store.activeLead.moves, this.store.activeLead.name, this.selectedMoveIdx);
+    await this.battleRenderer.playSequence(events);
+    if (!this.store.battle) return;
+    this.isAnimatingBattle = false;
+    this.battleMode = 'root';
+    const lead = this.store.activeLead;
+    this.battleRenderer.syncMonReadout('player', lead);
+    this.battleRenderer.syncMonReadout('enemy', this.store.battle.enemy);
+    this.battleRenderer.updateBottomPanel('root', `What will ${lead.name} do?`, lead.moves, lead.name, this.selectedMoveIdx);
+  }
+
+  private handleBattleCommand(cmd: 'fight' | 'bag' | 'party' | 'run' | 'back'): void {
+    if (this.isAnimatingBattle || !this.store.battle) return;
+    const lead = this.store.activeLead;
+    if (cmd === 'fight') {
+      const field = this.store.battle.field;
+      const usable = field ? getUsableMoveIndices(lead, field, 'player') : [0];
+      if (usable.length === 0) {
+        void this.runBattleTurn({ kind: 'move', moveIdx: -1 });
+        return;
       }
-      const caughtName = this.battleEnemy.name;
-      this.activeBallSlug = capType;
-      this.battleMessage = `You tossed a ${capType.replace('_', ' ')}!`;
-      this.battleMode = 'busy';
-      this.renderBattle();
-      this.playBattleSpriteAnimation('enemy', 'captured', 900);
-      window.setTimeout(() => {
-        this.activeBallSlug = null;
-        this.endBattle(`Gotcha! ${caughtName} was caught!`);
-      }, 900);
-    } else {
-      const shakeMsg =
-        attempt.shakes === 0
-          ? 'Oh no! The wild creature broke free!'
-          : attempt.shakes === 1
-            ? 'Aww! It appeared to be caught!'
-            : 'Gah! It was so close, too!';
-      this.battleMessage = shakeMsg;
-      this.battleMode = 'busy';
-      this.renderBattle();
-      window.setTimeout(() => this.enemyCounterTurn(), 650);
+      this.battleMode = 'fight';
+      this.battleRenderer.updateBottomPanel('fight', '', lead.moves, lead.name, this.selectedMoveIdx);
+    } else if (cmd === 'bag') {
+      this.openBag(true);
+    } else if (cmd === 'party') {
+      this.openPartyScreen('battle-switch');
+    } else if (cmd === 'back') {
+      this.battleMode = 'root';
+      this.battleRenderer.updateBottomPanel('root', `What will ${lead.name} do?`, lead.moves, lead.name, this.selectedMoveIdx);
+    } else if (cmd === 'run') {
+      void this.runBattleTurn({ kind: 'run' });
     }
   }
 
-  public startWildEncounter(forcedSpecies?: string, forcedLevel?: number): void {
-    if (this.battleEnemy) return;
-    this.closeModal();
-    this.closeDialogue();
+  private async handleBattleMove(idx: number): Promise<void> {
+    if (this.isAnimatingBattle || !this.store.battle) return;
+    this.selectedMoveIdx = idx;
+    await this.runBattleTurn({ kind: 'move', moveIdx: idx });
+  }
 
-    const wildZones = ['MAP_ROUTE1', 'MAP_ROUTE2', 'MAP_VIRIDIAN_FOREST', 'MAP_ROUTE22'];
-    const pickedZone = wildZones[Math.floor(Math.random() * wildZones.length)];
-    const enemy = forcedSpecies
-      ? this.engine.createMon(forcedSpecies, forcedLevel ?? 5)
-      : this.engine.rollWildEncounter(pickedZone);
+  private async runBattleTurn(action: Parameters<GameStore['executeBattleTurn']>[0]): Promise<void> {
+    if (this.isAnimatingBattle || !this.store.battle) return;
+    const res = this.store.executeBattleTurn(action);
+    if (res.status === 'rejected') {
+      this.callbacks.onToast(res.message, 2000);
+      return;
+    }
 
-    this.party.forEach((m) => {
-      m.statStages = defaultStatStages();
-    });
-    this.battleEnemy = enemy;
-    this.battleTurn = 1;
+    this.isAnimatingBattle = true;
+    this.battleMode = 'busy';
+    this.battleRenderer.updateBottomPanel('busy', this.battleMessage, this.store.activeLead.moves, this.store.activeLead.name, this.selectedMoveIdx);
+
+    await this.battleRenderer.playSequence(res.events);
+    if (!this.store.battle) return;
+    this.isAnimatingBattle = false;
+
+    if (res.status === 'victory') {
+      let badgeMsg = '';
+      if (this.activeTrainerBadgeId && this.store.earnBadge(this.activeTrainerBadgeId)) {
+        const b = this.badges.find((x) => x.id === this.activeTrainerBadgeId);
+        if (b) badgeMsg = ` Earned the ${b.name}!`;
+      }
+      this.saveProgress();
+      this.endBattle(`${res.message}${badgeMsg}`);
+      return;
+    }
+
+    if (res.status === 'caught' || res.status === 'escaped') {
+      this.saveProgress();
+      this.endBattle(res.message);
+      return;
+    }
+
+    if (res.status === 'whiteout') {
+      this.store.healParty(false);
+      this.saveProgress();
+      this.endBattle(res.message);
+      return;
+    }
+
+    if (res.status === 'forced-switch') {
+      this.openPartyScreen('battle-switch', { forced: true });
+      return;
+    }
+
+    const lead = this.store.activeLead;
     this.battleMode = 'root';
-    this.selectedMoveIdx = 0;
-    const typeLabel =
-      enemy.types[0] === enemy.types[1]
-        ? this.engine.getTypeName(enemy.types[0])
-        : `${this.engine.getTypeName(enemy.types[0])}/${this.engine.getTypeName(enemy.types[1])}`;
-    this.battleMessage = `A wild ${enemy.name} (${typeLabel}) appeared!`;
-    this.activeParticleTag = null;
-    this.activeBallSlug = null;
-    this.battleOverlay.classList.add('visible');
-    this.callbacks.onBattleStateChanged(true);
-    this.renderBattle();
-    this.playBattleSpriteAnimation('enemy', 'enter', 900);
-    this.playBattleSpriteAnimation('player', 'enter', 900);
-    this.engine.playCry(enemy.species);
+    this.battleRenderer.syncMonReadout('player', lead);
+    this.battleRenderer.syncMonReadout('enemy', this.store.battle.enemy);
+    this.battleRenderer.updateBottomPanel('root', `What will ${lead.name} do?`, lead.moves, lead.name, this.selectedMoveIdx);
+    this.saveProgress();
   }
 
   private endBattle(msg?: string): void {
+    this.battleRenderer.cancelAnimations();
+    this.animations.clearAll();
+    this.store.endBattle();
     this.closeModal();
-    this.battleEnemy = null;
     this.battleOverlay.classList.remove('visible');
     this.callbacks.onBattleStateChanged(false);
-    if (msg) this.callbacks.onToast(msg, 2600);
-  }
-
-  private getActiveLead(): MonInstance {
-    return this.party.find((m) => m.hp > 0) ?? this.party[0];
-  }
-
-  private playBattleSpriteAnimation(
-    side: 'player' | 'enemy',
-    animation: 'enter' | 'lunge' | 'hit' | 'faint' | 'captured',
-    durationMs = 650
-  ): void {
-    const sprite = this.battleOverlay.querySelector<HTMLElement>(`.fr-mon-${side}-spot .fr-mon-sprite`);
-    if (!sprite) return;
-    const className = `fr-anim-${animation}`;
-    sprite.classList.remove(className);
-    void sprite.offsetWidth;
-    sprite.classList.add(className);
-    window.setTimeout(() => sprite.classList.remove(className), durationMs);
-  }
-
-  private showMoveParticle(moveId: number): void {
-    const { hint } = this.engine.getMoveAnim(moveId);
-    const tag = hint?.tags[0];
-    if (!tag || !this.engine.db.particles?.[tag]) return;
-    this.activeParticleTag = tag;
-    this.renderBattle();
-    window.setTimeout(() => {
-      this.battleOverlay.querySelector('.fr-battle-particle')?.remove();
-      if (this.activeParticleTag === tag) this.activeParticleTag = null;
-    }, 850);
-  }
-
-  private enemyCounterTurn(): void {
-    const enemy = this.battleEnemy;
-    const playerMon = this.getActiveLead();
-    if (!enemy || enemy.hp <= 0) return;
-
-    this.battleTurn += 1;
-    const move = enemy.moves[Math.floor(Math.random() * enemy.moves.length)];
-    const res = this.engine.calculateMoveOutcome(enemy, playerMon, move);
-
-    if (res.missed) {
-      this.battleMessage = `Wild ${enemy.name} used ${move.name}, but it missed!`;
-      this.battleMode = 'root';
-    } else if (res.statChangeNote) {
-      if (res.statusApplied && playerMon.status === 'ok') playerMon.status = res.statusApplied;
-      this.battleMessage = `Wild ${res.statChangeNote}`;
-      this.battleMode = 'root';
-    } else if (res.effectiveness === 0) {
-      this.battleMessage = `Wild ${enemy.name} used ${move.name}! It doesn't affect ${playerMon.name}...`;
-      this.battleMode = 'root';
-    } else {
-      playerMon.hp = Math.max(0, playerMon.hp - res.damage);
-      if (res.statusApplied && playerMon.status === 'ok' && playerMon.hp > 0) {
-        playerMon.status = res.statusApplied;
-      }
-      if (playerMon.hp === 0) {
-        playerMon.status = 'fnt';
-        this.battleMessage = `Wild ${enemy.name} used ${move.name}! ${playerMon.name} fainted!`;
-        const hasAlive = this.party.some((m) => m.hp > 0);
-        if (!hasAlive) {
-          this.renderBattle();
-          window.setTimeout(() => {
-            this.party.forEach((m) => {
-              m.hp = m.maxHp;
-              m.status = 'ok';
-            });
-            this.endBattle('All creatures fainted! Rushed back to PokéCenter!');
-          }, 1100);
-          return;
-        }
-        this.battleMode = 'root';
-        this.renderBattle();
-        this.openPartyScreen('battle-switch', { forced: true });
-        return;
-      } else {
-        const effNote =
-          res.effectiveness >= 2 ? " It's super effective!" : res.effectiveness < 1 ? ' Not very effective...' : '';
-        const critNote = res.isCrit ? ' A critical hit!' : '';
-        this.battleMessage = `Wild ${enemy.name} used ${move.name} (-${res.damage} HP)!${critNote}${effNote}`;
-        this.battleMode = 'root';
-      }
-    }
-    this.renderBattle();
-    if (res.damage > 0 && playerMon.hp > 0) this.playBattleSpriteAnimation('player', 'hit');
-    if (!res.missed) this.playBattleSpriteAnimation('enemy', 'lunge');
-  }
-
-  private renderBattle(): void {
-    const enemy = this.battleEnemy;
-    if (!enemy) return;
-    const lead = this.getActiveLead();
-    const previousEnemyHpWidth = this.battleOverlay.querySelector<HTMLElement>('.fr-hb-enemy .fr-bar-fill')?.style.width;
-    const previousPlayerHpWidth = this.battleOverlay.querySelector<HTMLElement>('.fr-hb-player .fr-bar-fill')?.style.width;
-    const previousExpWidth = this.battleOverlay.querySelector<HTMLElement>('.fr-hb-exp-fill')?.style.width;
-
-    const ePct = Math.max(0, Math.min(100, Math.round((enemy.hp / enemy.maxHp) * 100)));
-    const pPct = Math.max(0, Math.min(100, Math.round((lead.hp / lead.maxHp) * 100)));
-    const leadExpPct = this.engine.getExpProgressPct(lead);
-    const eCls = ePct < 25 ? 'red' : ePct < 55 ? 'yellow' : 'green';
-    const pCls = pPct < 25 ? 'red' : pPct < 55 ? 'yellow' : 'green';
-    const alreadyOwned = this.party.some((m) => m.species === enemy.species);
-    const enemySpecies = this.engine.getSpecies(enemy.species);
-    const leadSpecies = this.engine.getSpecies(lead.species);
-    const particle = this.activeParticleTag ? this.engine.db.particles?.[this.activeParticleTag] : undefined;
-
-    const activeMove = lead.moves[this.selectedMoveIdx] ?? lead.moves[0];
-
-    let bottomHtml = '';
-    if (this.battleMode === 'fight') {
-      bottomHtml = `
-        <div class="fr-battle-bottom v2 fight-split">
-          <div class="fr-battle-moves-box">
-            <div class="fr-battle-cmd-grid fight">
-              ${lead.moves
-                .map(
-                  (mv, i) =>
-                    `<button class="fr-battle-choice ${i === this.selectedMoveIdx ? 'focused' : ''}" data-move="${i}" title="${mv.typeName} · PWR ${mv.power} · PP ${mv.pp}/${mv.maxPp}"><img src="/assets/ui/ui_widget_arrow_right.png" alt="" />${mv.name}</button>`
-                )
-                .join('')}
-              <button class="fr-battle-choice" data-cmd="back">BACK</button>
-            </div>
-          </div>
-          <div class="fr-battle-move-info">
-            <div class="fr-move-info-row"><span>PP</span><strong>${activeMove ? `${activeMove.pp}/${activeMove.maxPp}` : '--'}</strong></div>
-            <div class="fr-move-info-row"><span>TYPE/${activeMove ? activeMove.typeName.toUpperCase() : '---'}</span></div>
-          </div>
-        </div>
-      `;
-    } else {
-      bottomHtml = `
-        <div class="fr-battle-bottom v2">
-          <div class="fr-battle-msg-box">
-            <div class="fr-battle-msg">${this.battleMessage}</div>
-          </div>
-          <div class="fr-battle-cmds">
-            <div class="fr-battle-cmd-grid">
-              <button class="fr-battle-choice" data-cmd="fight"><img src="/assets/ui/ui_widget_arrow_right.png" alt="" />FIGHT</button>
-              <button class="fr-battle-choice" data-cmd="bag"><img src="/assets/ui/ui_widget_arrow_right.png" alt="" />BAG</button>
-              <button class="fr-battle-choice" data-cmd="party"><img src="/assets/ui/ui_widget_arrow_right.png" alt="" />POKéMON</button>
-              <button class="fr-battle-choice" data-cmd="run"><img src="/assets/ui/ui_widget_arrow_right.png" alt="" />RUN</button>
-            </div>
-          </div>
-        </div>
-      `;
-    }
-
-    this.battleOverlay.innerHTML = `
-      <div class="fr-battle-stage v2">
-        <div class="fr-battle-arena v2">
-          ${this.activeBallSlug ? `<div class="fr-battle-ball" style="--ball-sheet:url('/assets/ui/balls/${this.activeBallSlug}_sheet.png')" aria-hidden="true"></div>` : ''}
-          ${this.activeParticleTag && particle ? `<div class="fr-battle-particle" style="--particle-sheet:url('/assets/ui/particles/${this.activeParticleTag}.png');--particle-width:${particle.frameW}px;--particle-height:${particle.frameH}px;--particle-sheet-height:${particle.h}px;--particle-frames:${particle.frames}" aria-hidden="true"></div>` : ''}
-          <div class="fr-hb-enemy v2">
-            <div class="fr-hb-top">
-              <span>${enemy.name}</span>
-              <span>Lv${enemy.level}</span>
-            </div>
-            <div class="fr-hb-bar-row">
-              ${alreadyOwned ? '<img class="fr-caught-ind" src="/assets/ui/ui_hpstate_caught_ball.png" alt="Caught" />' : ''}
-              <div class="fr-bar-track battle"><div class="fr-bar-fill ${eCls}" style="width:${ePct}%"></div></div>
-            </div>
-          </div>
-
-          <div class="fr-mon-enemy-spot">
-            <img class="fr-grass-pad-img enemy" src="/assets/ui/v2/ui_battle_pad_enemy.png" alt="" />
-            <img class="fr-mon-sprite" src="${this.engine.getSpriteUrl(enemy.species, 'front', enemy.isShiny)}" style="--sprite-offset-y:${enemySpecies?.frontYOffset ?? 0}px;--sprite-elevation:${enemySpecies?.elevation ?? 0}px" alt="${enemy.name}" />
-          </div>
-
-          <div class="fr-mon-player-spot">
-            <img class="fr-grass-pad-img player" src="/assets/ui/v2/ui_battle_pad_player.png" alt="" />
-            <img class="fr-mon-sprite" src="${this.engine.getSpriteUrl(lead.species, 'back', lead.isShiny)}" style="--sprite-offset-y:${leadSpecies?.backYOffset ?? 0}px;--sprite-elevation:0px" alt="${lead.name}" />
-          </div>
-
-          <div class="fr-hb-player v2">
-            <div class="fr-hb-top">
-              <span>${lead.name}</span>
-              <span>Lv${lead.level}</span>
-            </div>
-            <div class="fr-hb-bar-row">
-              ${lead.status !== 'ok' ? `<img class="fr-status-pill" src="/assets/ui/ui_status_${lead.status}.png" alt="${lead.status}" />` : ''}
-              <div class="fr-bar-track battle"><div class="fr-bar-fill ${pCls}" style="width:${pPct}%"></div></div>
-            </div>
-            <div class="fr-hb-hp-line">${lead.hp}/${lead.maxHp}</div>
-            <div class="fr-hb-exp-wrap"><div class="fr-hb-exp-fill" style="width:${leadExpPct}%"></div></div>
-          </div>
-        </div>
-        ${bottomHtml}
-      </div>
-    `;
-
-    const enemyHpBar = this.battleOverlay.querySelector<HTMLElement>('.fr-hb-enemy .fr-bar-fill');
-    const playerHpBar = this.battleOverlay.querySelector<HTMLElement>('.fr-hb-player .fr-bar-fill');
-    const expBar = this.battleOverlay.querySelector<HTMLElement>('.fr-hb-exp-fill');
-    if (enemyHpBar && playerHpBar && expBar && previousEnemyHpWidth && previousPlayerHpWidth && previousExpWidth) {
-      enemyHpBar.style.width = previousEnemyHpWidth;
-      playerHpBar.style.width = previousPlayerHpWidth;
-      expBar.style.width = previousExpWidth;
-      void enemyHpBar.offsetWidth;
-      window.requestAnimationFrame(() => {
-        if (!enemyHpBar.isConnected || !playerHpBar.isConnected || !expBar.isConnected) return;
-        enemyHpBar.style.width = `${ePct}%`;
-        playerHpBar.style.width = `${pPct}%`;
-        expBar.style.width = `${leadExpPct}%`;
-      });
-    }
-
-    this.battleOverlay.querySelectorAll<HTMLButtonElement>('[data-cmd]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const cmd = btn.dataset.cmd;
-        if (cmd === 'fight') {
-          this.battleMode = 'fight';
-          this.renderBattle();
-        } else if (cmd === 'bag') {
-          this.openBag(true);
-        } else if (cmd === 'party') {
-          this.openPartyScreen('battle-switch');
-        } else if (cmd === 'back') {
-          this.battleMode = 'root';
-          this.battleMessage = `What will ${lead.name} do?`;
-          this.renderBattle();
-        } else if (cmd === 'run') {
-          this.endBattle('Got away safely!');
-        }
-      });
-    });
-
-    this.battleOverlay.querySelectorAll<HTMLButtonElement>('[data-move]').forEach((btn) => {
-      const idx = Number(btn.dataset.move);
-      btn.addEventListener('mouseenter', () => {
-        if (this.selectedMoveIdx !== idx) {
-          this.selectedMoveIdx = idx;
-          const infoEl = this.battleOverlay.querySelector('.fr-battle-move-info');
-          const mv = lead.moves[idx];
-          if (infoEl && mv) {
-            infoEl.innerHTML = `
-              <div class="fr-move-info-row"><span>PP</span><strong>${mv.pp}/${mv.maxPp}</strong></div>
-              <div class="fr-move-info-row"><span>TYPE/${mv.typeName.toUpperCase()}</span></div>
-            `;
-          }
-        }
-      });
-      btn.addEventListener('click', () => {
-        this.selectedMoveIdx = idx;
-        const mv = lead.moves[idx];
-        if (!mv || !this.battleEnemy) return;
-        if (mv.pp <= 0) {
-          this.callbacks.onToast('No PP left for this move!');
-          return;
-        }
-        mv.pp -= 1;
-
-        const res = this.engine.calculateMoveOutcome(lead, this.battleEnemy, mv);
-        if (res.missed) {
-          this.battleMessage = `${lead.name} used ${mv.name}, but it missed!`;
-          this.battleMode = 'busy';
-          this.renderBattle();
-          this.playBattleSpriteAnimation('player', 'lunge');
-          window.setTimeout(() => this.enemyCounterTurn(), 650);
-          return;
-        }
-
-        if (res.statChangeNote) {
-          if (res.statusApplied && this.battleEnemy.status === 'ok') {
-            this.battleEnemy.status = res.statusApplied;
-          }
-          this.battleMessage = res.statChangeNote;
-          this.battleMode = 'busy';
-          this.renderBattle();
-          this.playBattleSpriteAnimation('player', 'lunge');
-          window.setTimeout(() => this.enemyCounterTurn(), 650);
-          return;
-        }
-
-        if (res.effectiveness === 0) {
-          this.battleMessage = `${lead.name} used ${mv.name}! It doesn't affect wild ${this.battleEnemy.name}...`;
-          this.battleMode = 'busy';
-          this.renderBattle();
-          this.playBattleSpriteAnimation('player', 'lunge');
-          window.setTimeout(() => this.enemyCounterTurn(), 650);
-          return;
-        }
-
-        this.battleEnemy.hp = Math.max(0, this.battleEnemy.hp - res.damage);
-        if (res.statusApplied && this.battleEnemy.status === 'ok' && this.battleEnemy.hp > 0) {
-          this.battleEnemy.status = res.statusApplied;
-        }
-
-        if (this.battleEnemy.hp === 0) {
-          const defeatedName = this.battleEnemy.name;
-          const prog = this.engine.awardVictoryExp(lead, this.battleEnemy);
-          const extra: string[] = [`+${prog.expGain} EXP`];
-          if (prog.leveledUp) extra.push(`Lv${lead.level}!`);
-          if (prog.newMoves.length > 0) extra.push(`Learned ${prog.newMoves.join(', ')}!`);
-          if (prog.evolvedFrom) extra.push(`${prog.evolvedFrom} evolved into ${lead.name}!`);
-          this.battleMessage = `${this.battleEnemy.name} fainted!`;
-          this.battleMode = 'busy';
-          this.renderBattle();
-          this.playBattleSpriteAnimation('enemy', 'faint', 600);
-          window.setTimeout(() => this.endBattle(`${lead.name} defeated wild ${defeatedName} (${extra.join(' ')})!`), 600);
-          return;
-        }
-
-        const eff =
-          res.effectiveness >= 2 ? ' Super effective!' : res.effectiveness < 1 ? ' Not very effective...' : '';
-        const crit = res.isCrit ? ' Critical hit!' : '';
-        this.battleMessage = `${lead.name} used ${mv.name} (-${res.damage} HP)!${crit}${eff}`;
-        this.battleMode = 'busy';
-        this.renderBattle();
-        this.showMoveParticle(mv.moveId);
-        this.playBattleSpriteAnimation('player', 'lunge');
-        this.playBattleSpriteAnimation('enemy', 'hit');
-        window.setTimeout(() => this.enemyCounterTurn(), 650);
-      });
-    });
+    if (msg) this.callbacks.onToast(msg, 2800);
   }
 }

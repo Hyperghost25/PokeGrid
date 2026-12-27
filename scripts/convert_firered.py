@@ -37,6 +37,7 @@ OUT_ITEMS_DIR = OUT_UI / "items"
 OUT_BALLS_DIR = OUT_UI / "balls"
 OUT_TRAINERS_DIR = OUT_UI / "trainers"
 OUT_PARTICLES_DIR = OUT_UI / "particles"
+OUT_ANIM_BGS_DIR = OUT_UI / "anim_bgs"
 OUT_TERRAIN_DIR = OUT_UI / "terrain"
 OUT_NPCS_DIR = OUT_UI / "npcs"
 OUT_FX_DIR = OUT_UI / "fx"
@@ -396,6 +397,14 @@ def _parse_species_info(type_ids: dict[str, int], growth_ids: dict[str, int], ab
                 _int("baseSpAttack", 45),
                 _int("baseSpDefense", 45),
             ],
+            "evYield": [
+                _int("evYield_HP", 0),
+                _int("evYield_Attack", 0),
+                _int("evYield_Defense", 0),
+                _int("evYield_Speed", 0),
+                _int("evYield_SpAttack", 0),
+                _int("evYield_SpDefense", 0),
+            ],
             "types": [t1, t2],
             "catchRate": _int("catchRate", 45),
             "expYield": _int("expYield", 64),
@@ -407,13 +416,68 @@ def _parse_species_info(type_ids: dict[str, int], growth_ids: dict[str, int], ab
     return entries
 
 
+def _parse_abilities(ability_ids: dict[str, int]) -> dict[str, dict[str, Any]]:
+    """Parse gAbilityNames and gAbilityDescriptionPointers from src/data/text/abilities.h."""
+    text = _strip_c_comments((DECOMP / "src/data/text/abilities.h").read_text(encoding="utf-8"))
+    desc_vars = {
+        m.group(1): _decode_gba_text(" ".join(re.findall(r'"([^"]*)"', m.group(2))))
+        for m in re.finditer(r"\b(s[A-Za-z0-9_]+Description)\[\]\s*=\s*_\((.*?)\);", text, re.S)
+    }
+    descs_by_const: dict[str, str] = {}
+    ptr_m = re.search(r"gAbilityDescriptionPointers\[ABILITIES_COUNT\]\s*=\s*\{(.*?)\};", text, re.S)
+    if ptr_m:
+        for m in re.finditer(r"\[(ABILITY_[A-Z0-9_]+)\]\s*=\s*(s[A-Za-z0-9_]+)", ptr_m.group(1)):
+            descs_by_const[m.group(1)] = desc_vars.get(m.group(2), "")
+
+    names_by_const: dict[str, str] = {}
+    name_m = re.search(r"gAbilityNames\[ABILITIES_COUNT\].*?=\s*\{(.*?)\};", text, re.S)
+    if name_m:
+        for m in re.finditer(r"\[(ABILITY_[A-Z0-9_]+)\]\s*=\s*_\(\"([^\"]*)\"\)", name_m.group(1)):
+            names_by_const[m.group(1)] = _decode_gba_text(m.group(2))
+
+    out: dict[str, dict[str, Any]] = {}
+    for ab_const, ab_id in sorted(ability_ids.items(), key=lambda kv: kv[1]):
+        if ab_const == "ABILITIES_COUNT":
+            continue
+        out[str(ab_id)] = {
+            "id": ab_id,
+            "slug": ab_const.replace("ABILITY_", "").lower(),
+            "name": names_by_const.get(ab_const, ab_const.replace("ABILITY_", "").replace("_", " ")),
+            "description": descs_by_const.get(ab_const, ""),
+        }
+    return out
+
+
+def _parse_move_descriptions() -> dict[str, str]:
+    text = _strip_c_comments((DECOMP / "src/move_descriptions.c").read_text(encoding="utf-8"))
+    vars_map = {
+        m.group(1): _decode_gba_text(" ".join(re.findall(r'"([^"]*)"', m.group(2))))
+        for m in re.finditer(r"\b(gMoveDescription_[A-Za-z0-9_]+)\[\]\s*=\s*_\((.*?)\);", text, re.S)
+    }
+    ptr_m = re.search(r"gMoveDescriptionPointers\[MOVES_COUNT - 1\]\s*=\s*\{(.*?)\};", text, re.S)
+    out: dict[str, str] = {}
+    if ptr_m:
+        for m in re.finditer(r"\[(MOVE_[A-Z0-9_]+)\s*-\s*1\]\s*=\s*(gMoveDescription_[A-Za-z0-9_]+)", ptr_m.group(1)):
+            out[m.group(1)] = vars_map.get(m.group(2), "")
+    return out
+
+
 def _parse_moves(type_ids: dict[str, int], move_ids: dict[str, int], move_names: dict[str, str]) -> dict[str, dict[str, Any]]:
     effect_ids = _parse_defines(DECOMP / "include/constants/battle_move_effects.h", "EFFECT_")
+    move_descs = _parse_move_descriptions()
     text = _strip_c_comments((DECOMP / "src/data/battle_moves.h").read_text(encoding="utf-8"))
     m = re.search(r"gBattleMoves\[MOVES_COUNT\]\s*=\s*\{(.*)\};", text, re.S)
     out: dict[str, dict[str, Any]] = {}
     if not m:
         return out
+    flag_map = {
+        "FLAG_MAKES_CONTACT": "contact",
+        "FLAG_PROTECT_AFFECTED": "protect",
+        "FLAG_MAGIC_COAT_AFFECTED": "magic_coat",
+        "FLAG_SNATCH_AFFECTED": "snatch",
+        "FLAG_MIRROR_MOVE_AFFECTED": "mirror_move",
+        "FLAG_KINGS_ROCK_AFFECTED": "kings_rock",
+    }
     for mv, b in _iter_designated_blocks(m.group(1), "MOVE_"):
         if mv == "MOVE_NONE":
             continue
@@ -421,6 +485,10 @@ def _parse_moves(type_ids: dict[str, int], move_ids: dict[str, int], move_names:
         def _field(name: str) -> str:
             fm = re.search(rf"\.{name}\s*=\s*([^,\n]+)", b)
             return fm.group(1).strip() if fm else "0"
+
+        flags_raw = _field("flags")
+        flags = [short for cflag, short in flag_map.items() if cflag in flags_raw]
+        target_raw = _field("target").replace("MOVE_TARGET_", "").lower()
 
         slug = mv.replace("MOVE_", "").lower()
         out[slug] = {
@@ -435,6 +503,9 @@ def _parse_moves(type_ids: dict[str, int], move_ids: dict[str, int], move_names:
             "pp": int(_field("pp")),
             "secondaryEffectChance": int(_field("secondaryEffectChance")),
             "priority": int(_field("priority")),
+            "target": target_raw,
+            "flags": flags,
+            "description": move_descs.get(mv, ""),
         }
     return out
 
@@ -460,9 +531,8 @@ def _parse_learnsets(move_ids: dict[str, int]) -> dict[str, list[list[int]]]:
     return out
 
 
-def _parse_tmhm_learnsets(move_ids: dict[str, int], item_ids: dict[str, int]) -> dict[str, list[int]]:
-    """Parse TM/HM compatibility per species as list of move IDs."""
-    # Map ITEM_TM01_FOCUS_PUNCH -> MOVE_FOCUS_PUNCH via sTMHMMoves in party_menu.c
+def _parse_tmhm_learnsets(move_ids: dict[str, int], item_ids: dict[str, int]) -> tuple[dict[str, list[int]], dict[str, int]]:
+    """Parse TM/HM compatibility per species as list of move IDs, plus itemSlug -> moveId map."""
     pm_text = _strip_c_comments((DECOMP / "src/party_menu.c").read_text(encoding="utf-8"))
     m_tm_tbl = re.search(r"sTMHMMoves\[NUM_TECHNICAL_MACHINES \+ NUM_HIDDEN_MACHINES\]\s*=\s*\{(.*?)\};", pm_text, re.S)
     tm_moves: list[int] = []
@@ -471,6 +541,13 @@ def _parse_tmhm_learnsets(move_ids: dict[str, int], item_ids: dict[str, int]) ->
             tm_moves.append(move_ids.get(mv_name, 0))
 
     tm_base = item_ids.get("ITEM_TM01_FOCUS_PUNCH", 289)
+    item_to_move: dict[str, int] = {}
+    for iconst, iid in item_ids.items():
+        if iconst.startswith("ITEM_TM") or iconst.startswith("ITEM_HM"):
+            idx = iid - tm_base
+            if 0 <= idx < len(tm_moves) and tm_moves[idx] > 0:
+                item_to_move[iconst.replace("ITEM_", "").lower()] = tm_moves[idx]
+
     text = _strip_c_comments((DECOMP / "src/data/pokemon/tmhm_learnsets.h").read_text(encoding="utf-8"))
     out: dict[str, list[int]] = {}
     for m in re.finditer(r"\[(SPECIES_[A-Z0-9_]+)\]\s*=\s*TMHM_LEARNSET\((.*?)\)\s*,", text, re.S):
@@ -482,7 +559,7 @@ def _parse_tmhm_learnsets(move_ids: dict[str, int], item_ids: dict[str, int]) ->
             if 0 <= idx < len(tm_moves) and tm_moves[idx] > 0:
                 compat.append(tm_moves[idx])
         out[sp] = compat
-    return out
+    return out, item_to_move
 
 
 def _parse_tutor_learnsets(move_ids: dict[str, int]) -> dict[str, list[int]]:
@@ -625,12 +702,15 @@ def _parse_item_effects() -> dict[str, dict[str, Any]]:
                 cure.append("frz")
             if "ITEM3_BURN" in body:
                 cure.append("brn")
-        revive = "ITEM4_REVIVE" in body
-        sacred_ash = "ITEM0_SACRED_ASH" in body
+        cure_confusion = "ITEM3_CONFUSION" in body or "ITEM3_STATUS_ALL" in body
+        cure_infatuation = "ITEM0_INFATUATION" in body
         level_up = "ITEM3_LEVEL_UP" in body
+        # RareCandy sets ITEM4_REVIVE in C only so it can level fainted mons; it does not revive!
+        revive = "ITEM4_REVIVE" in body and not level_up
+        sacred_ash = "ITEM0_SACRED_ASH" in body
         evo_stone = "ITEM4_EVO_STONE" in body
         heal_hp: int | str = 0
-        if "ITEM4_HEAL_HP" in body:
+        if "ITEM4_HEAL_HP" in body and not level_up:
             m6 = re.search(r"\[6\]\s*=\s*([^,\n]+)", body)
             if m6:
                 v6 = m6.group(1).strip()
@@ -640,13 +720,67 @@ def _parse_item_effects() -> dict[str, dict[str, Any]]:
                     heal_hp = "half"
                 elif v6.isdigit():
                     heal_hp = int(v6)
+
+        pp_heal: int | str = 0
+        pp_heal_all = False
+        if "ITEM4_HEAL_PP_ALL" in body:
+            pp_heal_all = "ITEM4_HEAL_PP_ONE" not in body
+            m6 = re.search(r"\[6\]\s*=\s*([^,\n]+)", body)
+            if m6:
+                v6 = m6.group(1).strip()
+                if v6 == "ITEM6_HEAL_PP_FULL":
+                    pp_heal = "full"
+                elif v6.isdigit():
+                    pp_heal = int(v6)
+
+        pp_up = 3 if "ITEM5_PP_MAX" in body else (1 if "ITEM4_PP_UP" in body else 0)
+
+        ev_stat: int | None = None
+        if "ITEM4_EV_HP" in body:
+            ev_stat = 0
+        elif "ITEM4_EV_ATK" in body:
+            ev_stat = 1
+        elif "ITEM5_EV_DEF" in body:
+            ev_stat = 2
+        elif "ITEM5_EV_SPEED" in body:
+            ev_stat = 3
+        elif "ITEM5_EV_SPATK" in body:
+            ev_stat = 4
+        elif "ITEM5_EV_SPDEF" in body:
+            ev_stat = 5
+        ev_amount = 10 if ev_stat is not None and "ITEM6_ADD_EV" in body else 0
+
+        battle_boost: str | None = None
+        if "ITEM0_X_ATTACK" in body or "[0] = 1" in body:
+            battle_boost = "atk"
+        elif "ITEM0_DIRE_HIT" in body or "[0] = 2 << 4" in body:
+            battle_boost = "crit"
+        elif "ITEM1_X_DEFEND" in body or "[1] = 1 << 4" in body:
+            battle_boost = "def"
+        elif "ITEM1_X_SPEED" in body or "[1] = 1" in body:
+            battle_boost = "spd"
+        elif "ITEM2_X_ACCURACY" in body or "[2] = 1 << 4" in body:
+            battle_boost = "acc"
+        elif "ITEM2_X_SPATK" in body or "[2] = 1" in body:
+            battle_boost = "spatk"
+        elif "ITEM3_GUARD_SPEC" in body:
+            battle_boost = "mist"
+
         sym_map[sym] = {
             "healHp": heal_hp,
             "revive": revive,
             "cureStatus": cure,
+            "cureConfusion": cure_confusion,
+            "cureInfatuation": cure_infatuation,
             "sacredAsh": sacred_ash,
             "levelUp": level_up,
             "evoStone": evo_stone,
+            "ppHeal": pp_heal,
+            "ppHealAll": pp_heal_all,
+            "ppUp": pp_up,
+            "evStat": ev_stat,
+            "evAmount": ev_amount,
+            "battleBoost": battle_boost,
         }
 
     out: dict[str, dict[str, Any]] = {}
@@ -683,18 +817,15 @@ def _parse_wild_encounters(valid_slugs: set[str]) -> list[dict[str, Any]]:
     if not groups:
         return []
     encounters = groups[0].get("encounters", [])
-    weights = [20, 20, 10, 10, 10, 10, 5, 5, 4, 4, 1, 1]
-    zones: list[dict[str, Any]] = []
-    for entry in encounters:
-        base_label = entry.get("base_label", "")
-        if "LeafGreen" in base_label:
-            continue
-        land = entry.get("land_mons")
-        if not land:
-            continue
-        mons = land.get("mons", [])
+    land_weights = [20, 20, 10, 10, 10, 10, 5, 5, 4, 4, 1, 1]
+    water_weights = [60, 30, 5, 4, 1]
+    fish_weights = [70, 30, 60, 20, 20, 40, 40, 15, 4, 1]
+
+    def _slots_from(section: dict[str, Any] | None, weights: list[int]) -> list[dict[str, Any]]:
+        if not section:
+            return []
         slots = []
-        for idx, mon in enumerate(mons):
+        for idx, mon in enumerate(section.get("mons", [])):
             sp_slug = mon["species"].replace("SPECIES_", "").lower()
             if sp_slug not in valid_slugs:
                 continue
@@ -704,14 +835,39 @@ def _parse_wild_encounters(valid_slugs: set[str]) -> list[dict[str, Any]]:
                 "maxLevel": int(mon["max_level"]),
                 "weight": weights[idx] if idx < len(weights) else 1,
             })
-        if slots:
+        return slots
+
+    zones: list[dict[str, Any]] = []
+    for entry in encounters:
+        base_label = entry.get("base_label", "")
+        if "LeafGreen" in base_label:
+            continue
+        land = entry.get("land_mons")
+        water = entry.get("water_mons")
+        rock = entry.get("rock_smash_mons")
+        fish = entry.get("fishing_mons")
+        land_slots = _slots_from(land, land_weights)
+        water_slots = _slots_from(water, water_weights)
+        rock_slots = _slots_from(rock, water_weights)
+        fish_slots = _slots_from(fish, fish_weights)
+        if land_slots or water_slots or rock_slots or fish_slots:
             map_name = entry["map"].replace("MAP_", "").replace("_", " ").title()
-            zones.append({
+            z: dict[str, Any] = {
                 "mapId": entry["map"],
                 "name": map_name,
-                "encounterRate": int(land.get("encounter_rate", 20)),
-                "slots": slots,
-            })
+                "encounterRate": int((land or water or rock or fish or {}).get("encounter_rate", 20)),
+                "slots": land_slots if land_slots else water_slots,
+            }
+            if water_slots:
+                z["waterRate"] = int(water.get("encounter_rate", 4))
+                z["waterSlots"] = water_slots
+            if rock_slots:
+                z["rockSmashRate"] = int(rock.get("encounter_rate", 20))
+                z["rockSmashSlots"] = rock_slots
+            if fish_slots:
+                z["fishingRate"] = int(fish.get("encounter_rate", 20))
+                z["fishingSlots"] = fish_slots
+            zones.append(z)
     return zones
 
 
@@ -866,6 +1022,13 @@ def _extract_trainers(all_gfx: dict[str, Path], move_ids: dict[str, int]) -> tup
         if mons:
             parties[p_sym] = mons
 
+    bm_text = _strip_c_comments((DECOMP / "src/battle_main.c").read_text(encoding="utf-8"))
+    money_tbl: dict[str, int] = {}
+    mt_m = re.search(r"gTrainerMoneyTable\[\]\s*=\s*\{(.*?)\};", bm_text, re.S)
+    if mt_m:
+        for tcls, mult in re.findall(r"\{\s*TRAINER_CLASS_([A-Z0-9_]+)\s*,\s*(\d+)\s*\}", mt_m.group(1)):
+            money_tbl[tcls] = int(mult)
+
     tr_text = _strip_c_comments((DECOMP / "src/data/trainers.h").read_text(encoding="utf-8"))
     tr_m = re.search(r"gTrainers\[\]\s*=\s*\{(.*)\};", tr_text, re.S)
     trainers_out: dict[str, Any] = {}
@@ -885,22 +1048,199 @@ def _extract_trainers(all_gfx: dict[str, Path], move_ids: dict[str, int]) -> tup
             dbl_m = re.search(r"\.doubleBattle\s*=\s*(TRUE|FALSE)", blk)
             items_m = re.search(r"\.items\s*=\s*\{([^}]+)\}", blk)
             items = [it.replace("ITEM_", "").lower() for it in re.findall(r"ITEM_[A-Z0-9_]+", items_m.group(1)) if it != "ITEM_NONE"] if items_m else []
+            ai_m = re.search(r"\.aiFlags\s*=\s*([^,\n]+)", blk)
+            ai_flags = re.findall(r"AI_SCRIPT_[A-Z0-9_]+", ai_m.group(1)) if ai_m else ["AI_SCRIPT_CHECK_BAD_MOVE"]
+            tclass_const = cm.group(1) if cm else "PKMN_TRAINER"
             slug = tkey.replace("TRAINER_", "").lower()
             trainers_out[slug] = {
                 "slug": slug,
                 "name": name,
-                "class": cm.group(1).replace("_", " ").title() if cm else "Trainer",
+                "class": tclass_const.replace("_", " ").title(),
                 "pic": trainer_pic_slugs.get(pic_m.group(1), "youngster") if pic_m else "youngster",
                 "doubleBattle": bool(dbl_m and dbl_m.group(1) == "TRUE"),
                 "items": items,
+                "aiFlags": ai_flags,
+                "moneyRate": money_tbl.get(tclass_const, 5),
                 "party": parties[pm.group(1)],
             }
 
     return {"frontCount": len(trainer_pic_slugs), "back": back_meta}, trainers_out
 
 
-def _extract_particles_and_move_anims(all_gfx: dict[str, Path]) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Extract all gBattleAnimPicTable particle PNGs and parse battle_anim_scripts.s move anim hints."""
+def _extract_anim_backgrounds() -> list[str]:
+    """Decode authentic GBA battle_anims backgrounds and stat masks into PNGs under assets/ui/anim_bgs/."""
+    OUT_ANIM_BGS_DIR.mkdir(parents=True, exist_ok=True)
+    ba_h = _strip_c_comments((DECOMP / "src/data/battle_anim.h").read_text(encoding="utf-8"))
+    gfx_c = _strip_c_comments((DECOMP / "src/graphics.c").read_text(encoding="utf-8"))
+
+    sym_path: dict[str, str] = {}
+    for m in re.finditer(r'const\s+u(?:32|16|8)\s+(gBattleAnimBg\w+)\[\]\s*=\s*INCBIN_\w+\("([^"]+)"\)', gfx_c):
+        sym_path[m.group(1)] = m.group(2)
+
+    def _decode_tilemap_png(img_p: Path, bin_p: Path, pal_p: Path | None, out_p: Path, transparent_zero: bool = False) -> bool:
+        if not (img_p.exists() and bin_p.exists()):
+            return False
+        ts = Image.open(img_p)
+        raw = np.array(ts, dtype=np.uint8)
+        if pal_p and pal_p.exists():
+            cols = _load_jasc_pal(pal_p)
+        else:
+            pal = ts.getpalette() or []
+            cols = [(pal[i * 3], pal[i * 3 + 1], pal[i * 3 + 2]) for i in range(len(pal) // 3)]
+        bdata = bin_p.read_bytes()
+        entries = struct.unpack(f"<{len(bdata) // 2}H", bdata)
+        tw_tiles = max(1, ts.width // 8)
+        cols_map = 64 if len(entries) >= 2048 else 32
+        rows = max(20, min(32, len(entries) // cols_map))
+        w_px = min(cols_map, 32) * 8
+        h_px = rows * 8
+        out = np.zeros((h_px, w_px, 4), dtype=np.uint8)
+        for ty in range(rows):
+            for tx in range(w_px // 8):
+                idx = ty * cols_map + tx
+                if idx >= len(entries):
+                    continue
+                val = entries[idx]
+                tid = val & 0x3FF
+                hflip = (val >> 10) & 1
+                vflip = (val >> 11) & 1
+                sx = (tid % tw_tiles) * 8
+                sy = (tid // tw_tiles) * 8
+                if sy + 8 > raw.shape[0] or sx + 8 > raw.shape[1]:
+                    continue
+                tile_px = raw[sy : sy + 8, sx : sx + 8].copy()
+                if hflip:
+                    tile_px = np.fliplr(tile_px)
+                if vflip:
+                    tile_px = np.flipud(tile_px)
+                for py in range(8):
+                    for px in range(8):
+                        ci = int(tile_px[py, px]) & 0xF
+                        if transparent_zero and ci == 0:
+                            continue
+                        r, g, b = cols[ci] if ci < len(cols) else (0, 0, 0)
+                        out[ty * 8 + py, tx * 8 + px] = (r, g, b, 255)
+        Image.fromarray(out, mode="RGBA").save(out_p)
+        return True
+
+    extracted: list[str] = []
+    tbl_m = re.search(r"gBattleAnimBackgroundTable\[\]\s*=\s*\{(.*?)\};", ba_h, re.S)
+    if tbl_m:
+        for m in re.finditer(r"\[BG_([A-Z0-9_]+)\]\s*=\s*\{(g\w+),\s*(g\w+),\s*(g\w+)\}", tbl_m.group(1)):
+            bg_name, img_s, pal_s, map_s = m.group(1), m.group(2), m.group(3), m.group(4)
+            if "CONTESTS" in bg_name or bg_name == "NONE":
+                continue
+            slug = bg_name.lower()
+            ip = DECOMP / sym_path.get(img_s, "").replace(".4bpp.lz", ".png")
+            pp = DECOMP / sym_path.get(pal_s, "").replace(".gbapal.lz", ".pal")
+            mp = DECOMP / sym_path.get(map_s, "").replace(".bin.lz", ".bin")
+            if _decode_tilemap_png(ip, mp, pp if pp.exists() else None, OUT_ANIM_BGS_DIR / f"{slug}.png"):
+                extracted.append(slug)
+
+    # Extra non-table battle anim BGs (sandstorm, surf water) + authentic Stat Up/Down masks
+    bg_dir = DECOMP / "graphics/battle_anims/backgrounds"
+    if _decode_tilemap_png(bg_dir / "sandstorm_brew.png", bg_dir / "sandstorm_brew.bin", None, OUT_ANIM_BGS_DIR / "sandstorm_brew.png", transparent_zero=True):
+        extracted.append("sandstorm_brew")
+    if _decode_tilemap_png(bg_dir / "water.png", bg_dir / "water_opponent.bin", None, OUT_ANIM_BGS_DIR / "water_opponent.png", transparent_zero=True):
+        extracted.append("water_opponent")
+    if _decode_tilemap_png(bg_dir / "water.png", bg_dir / "water_player.bin", None, OUT_ANIM_BGS_DIR / "water_player.png", transparent_zero=True):
+        extracted.append("water_player")
+
+    masks_dir = DECOMP / "graphics/battle_anims/masks"
+    if _decode_tilemap_png(masks_dir / "stat.png", masks_dir / "stat_tilemap_1.bin", masks_dir / "stat1.pal", OUT_ANIM_BGS_DIR / "stat_up.png", transparent_zero=True):
+        extracted.append("stat_up")
+    if _decode_tilemap_png(masks_dir / "stat.png", masks_dir / "stat_tilemap_2.bin", masks_dir / "stat2.pal", OUT_ANIM_BGS_DIR / "stat_down.png", transparent_zero=True):
+        extracted.append("stat_down")
+    for mask_name in ("metal_shine", "light_beam", "cure_bubbles", "curse"):
+        if _decode_tilemap_png(masks_dir / f"{mask_name}.png", masks_dir / f"{mask_name}.bin", None, OUT_ANIM_BGS_DIR / f"{mask_name}.png", transparent_zero=True):
+            extracted.append(mask_name)
+
+    return extracted
+
+
+def _parse_sprite_templates(particles_meta: dict[str, Any]) -> dict[str, Any]:
+    """Parse all g*SpriteTemplate structs, AnimCmd tables, and callbacks from src/battle_anim*.c and src/data/battle_anim.h."""
+    files = sorted((DECOMP / "src").glob("battle_anim*.c")) + [DECOMP / "src/data/battle_anim.h"]
+    templates: dict[str, Any] = {}
+
+    def _eval_int(tok: str) -> int:
+        tok = tok.strip()
+        if tok == "TRUE":
+            return 1
+        if tok == "FALSE":
+            return 0
+        try:
+            return int(tok, 0)
+        except ValueError:
+            return 0
+
+    for fp in files:
+        text = _strip_c_comments(fp.read_text(encoding="utf-8"))
+        # Map AnimCmd arrays in this translation unit
+        anim_cmds: dict[str, tuple[list[dict[str, Any]], bool]] = {}
+        for am in re.finditer(r"static\s+const\s+union\s+AnimCmd\s+(s\w+)\[\]\s*=\s*\{(.*?)\};", text, re.S):
+            aname, abody = am.group(1), am.group(2)
+            frames_seq: list[dict[str, Any]] = []
+            for fm in re.finditer(r"ANIMCMD_FRAME\(([^)]+)\)", abody):
+                parts = [p.strip() for p in fm.group(1).split(",")]
+                tile = _eval_int(parts[0])
+                dur = max(1, _eval_int(parts[1])) if len(parts) > 1 else 1
+                entry: dict[str, Any] = {"tile": tile, "dur": dur}
+                for p in parts[2:]:
+                    if ".hFlip" in p and "TRUE" in p:
+                        entry["hFlip"] = True
+                    if ".vFlip" in p and "TRUE" in p:
+                        entry["vFlip"] = True
+                frames_seq.append(entry)
+            loop = "ANIMCMD_JUMP" in abody
+            if frames_seq:
+                anim_cmds[aname] = (frames_seq, loop)
+
+        anim_tables: dict[str, list[dict[str, Any]]] = {}
+        for tm in re.finditer(r"static\s+const\s+union\s+AnimCmd\s*\*const\s+(s\w+)\[\]\s*=\s*\{(.*?)\};", text, re.S):
+            tname, tbody = tm.group(1), tm.group(2)
+            entries = []
+            for ref in re.findall(r"\b(s\w+)\b", tbody):
+                if ref in anim_cmds:
+                    seq, loop = anim_cmds[ref]
+                    entries.append({"frames": seq, "loop": loop})
+            if entries:
+                anim_tables[tname] = entries
+
+        # Also extract global/static SpriteTemplates
+        for spm in re.finditer(r"(?:const|static\s+const)\s+struct\s+SpriteTemplate\s+(g[A-Za-z0-9_]+|s[A-Za-z0-9_]+)\s*=\s*\{(.*?)\};", text, re.S):
+            sname, sbody = spm.group(1), spm.group(2)
+            if not sname.startswith("g"):
+                continue
+            tag_m = re.search(r"\.tileTag\s*=\s*(ANIM_TAG_[A-Z0-9_]+)", sbody)
+            oam_m = re.search(r"\.oam\s*=\s*&gOamData_\w+_(\d+)x(\d+)", sbody)
+            cb_m = re.search(r"\.callback\s*=\s*([A-Za-z0-9_]+)", sbody)
+            anims_m = re.search(r"\.anims\s*=\s*([A-Za-z0-9_]+)", sbody)
+
+            cb = cb_m.group(1) if cb_m else "SpriteCallbackDummy"
+            if not tag_m or not oam_m:
+                # Special non-particle mon/blend templates like gHorizontalLungeSpriteTemplate
+                templates[sname] = {"tag": None, "fw": 0, "fh": 0, "cb": cb, "anims": []}
+                continue
+
+            tslug = tag_m.group(1).replace("ANIM_TAG_", "").lower()
+            if tslug not in particles_meta:
+                continue
+            fw, fh = int(oam_m.group(1)), int(oam_m.group(2))
+            anims_ref = anims_m.group(1) if anims_m else "gDummySpriteAnimTable"
+            parsed_anims = anim_tables.get(anims_ref, [])
+            templates[sname] = {
+                "tag": tslug,
+                "fw": fw,
+                "fh": fh,
+                "cb": cb,
+                "anims": parsed_anims,
+            }
+    return templates
+
+
+def _extract_particles_and_move_anims(all_gfx: dict[str, Path]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Extract all gBattleAnimPicTable particle PNGs, SpriteTemplates, and compiled Move_*/Status_*/General_* script timelines."""
     ba_text = _strip_c_comments((DECOMP / "src/data/battle_anim.h").read_text(encoding="utf-8"))
     pic_m = re.search(r"gBattleAnimPicTable\[\]\s*=\s*\{(.*?)\};", ba_text, re.S)
     pal_m = re.search(r"gBattleAnimPaletteTable\[\]\s*=\s*\{(.*?)\};", ba_text, re.S)
@@ -929,7 +1269,9 @@ def _extract_particles_and_move_anims(all_gfx: dict[str, Path]) -> tuple[dict[st
         frames = max(1, im.height // max(1, frame_h))
         particles_meta[slug] = {"w": im.width, "h": im.height, "frameW": frame_w, "frameH": frame_h, "frames": frames}
 
-    # Parse battle_anim_scripts.s for each Move_XXX block
+    sprite_templates = _parse_sprite_templates(particles_meta)
+
+    # Parse battle_anim_scripts.s blocks and tables
     asm_text = (DECOMP / "data/battle_anim_scripts.s").read_text(encoding="utf-8")
     tbl_m = re.search(r"gBattleAnims_Moves::(.*?)(?:\n\n|\ngBattleAnims_)", asm_text, re.S)
     move_labels: dict[str, str] = {}
@@ -937,8 +1279,188 @@ def _extract_particles_and_move_anims(all_gfx: dict[str, Path]) -> tuple[dict[st
         for idx, lm in enumerate(re.finditer(r"\.4byte\s+(Move_[A-Za-z0-9_]+)", tbl_m.group(1))):
             move_labels[lm.group(1)] = str(idx)
 
-    blocks = re.split(r"(?=^Move_[A-Za-z0-9_]+:)", asm_text, flags=re.M)
+    # Split ALL labels in battle_anim_scripts.s so subroutines (`call RoarEffect`) and continuations (`goto`) resolve
+    all_blocks: dict[str, list[str]] = {}
+    cur_label: str | None = None
+    for raw_line in asm_text.splitlines():
+        line = re.sub(r"@.*", "", raw_line).strip()
+        if not line:
+            continue
+        lm = re.match(r"^([A-Za-z0-9_]+):+$", line)
+        if lm:
+            cur_label = lm.group(1)
+            all_blocks.setdefault(cur_label, [])
+            continue
+        if cur_label is not None:
+            if line.startswith(".") and not line.startswith(".4byte"):
+                continue
+            all_blocks[cur_label].append(line)
+
+    const_map = {
+        "ANIM_ATTACKER": "attacker",
+        "ANIM_TARGET": "target",
+        "ANIM_ATK_PARTNER": "attacker",
+        "ANIM_DEF_PARTNER": "target",
+        "SOUND_PAN_ATTACKER": -64,
+        "SOUND_PAN_TARGET": 63,
+        "TRUE": 1,
+        "FALSE": 0,
+        "RGB_BLACK": "#000000",
+        "RGB_WHITE": "#ffffff",
+        "RGB_RED": "#ef4444",
+    }
+
+    def _parse_arg(tok: str) -> Any:
+        t = tok.strip()
+        if t in const_map:
+            return const_map[t]
+        m_rgb = re.match(r"RGB\((\d+),\s*(\d+),\s*(\d+)\)", t)
+        if m_rgb:
+            r = min(255, int(m_rgb.group(1)) * 8)
+            g = min(255, int(m_rgb.group(2)) * 8)
+            b = min(255, int(m_rgb.group(3)) * 8)
+            return f"#{r:02x}{g:02x}{b:02x}"
+        try:
+            return int(t, 0)
+        except ValueError:
+            return t
+
+    def _compile_block(entry_label: str) -> tuple[list[dict[str, Any]], int, list[str], str | None, list[str]]:
+        steps: list[dict[str, Any]] = []
+        tags: list[str] = []
+        se_list: list[str] = []
+        first_bg: str | None = None
+        cur_f = 0
+
+        def _walk(label: str, stack: set[str], steps_budget: list[int]) -> None:
+            nonlocal cur_f, first_bg
+            if label in stack or label not in all_blocks or steps_budget[0] <= 0:
+                return
+            stack.add(label)
+            for line in all_blocks[label]:
+                if steps_budget[0] <= 0:
+                    break
+                steps_budget[0] -= 1
+                parts = re.split(r"[\s,]+", line, maxsplit=1)
+                cmd = parts[0]
+                rest = parts[1].strip() if len(parts) > 1 else ""
+                args = [a.strip() for a in rest.split(",")] if rest else []
+
+                if cmd == "loadspritegfx" and args:
+                    tslug = args[0].replace("ANIM_TAG_", "").lower()
+                    if tslug in particles_meta and tslug not in tags:
+                        tags.append(tslug)
+                elif cmd == "delay" and args:
+                    cur_f += max(0, int(_parse_arg(args[0])) if isinstance(_parse_arg(args[0]), int) else 1)
+                elif cmd == "waitforvisualfinish":
+                    cur_f += 14
+                elif cmd == "call" and args:
+                    _walk(args[0], stack, steps_budget)
+                elif cmd == "goto" and args:
+                    _walk(args[0], stack, steps_budget)
+                    break
+                elif cmd == "choosetwoturnanim" and len(args) >= 2:
+                    _walk(args[1], stack, steps_budget)
+                    break
+                elif cmd == "return" or cmd == "end":
+                    break
+                elif cmd in ("fadetobg", "changebg") and args:
+                    bg = args[0].replace("BG_", "").lower()
+                    if first_bg is None:
+                        first_bg = bg
+                    steps.append({"f": cur_f, "op": "bg", "bg": bg})
+                    if cmd == "fadetobg":
+                        cur_f += 6
+                elif cmd == "fadetobgfromset" and args:
+                    bg = args[0].replace("BG_", "").lower()
+                    if first_bg is None:
+                        first_bg = bg
+                    steps.append({"f": cur_f, "op": "bg", "bg": bg})
+                    cur_f += 6
+                elif cmd == "restorebg":
+                    steps.append({"f": cur_f, "op": "restoreBg"})
+                elif cmd == "createsprite" and len(args) >= 2:
+                    tname = args[0]
+                    side_target = "target" if args[1] in ("ANIM_TARGET", "ANIM_DEF_PARTNER") else "attacker"
+                    parsed_nums = [_parse_arg(a) for a in args[3:]]
+                    if tname in ("gHorizontalLungeSpriteTemplate", "gSlideMonToOffsetSpriteTemplate", "gSlideMonToOffsetAndBackSpriteTemplate"):
+                        steps.append({"f": cur_f, "op": "lunge", "who": side_target})
+                    elif tname == "gVerticalDipSpriteTemplate":
+                        steps.append({"f": cur_f, "op": "dip", "who": side_target})
+                    elif tname == "gSimplePaletteBlendSpriteTemplate":
+                        pal_arg = rest
+                        scope = "bg"
+                        if "F_PAL_ATTACKER" in pal_arg:
+                            scope = "attacker"
+                        elif "F_PAL_TARGET" in pal_arg:
+                            scope = "target"
+                        elif "F_PAL_BATTLERS" in pal_arg:
+                            scope = "all"
+                        col = parsed_nums[-1] if parsed_nums and isinstance(parsed_nums[-1], str) and parsed_nums[-1].startswith("#") else "#000000"
+                        steps.append({"f": cur_f, "op": "blend", "col": col, "dur": 14, "scope": scope})
+                    elif tname in sprite_templates and sprite_templates[tname].get("tag"):
+                        tslug = sprite_templates[tname]["tag"]
+                        if tslug not in tags:
+                            tags.append(tslug)
+                        steps.append({
+                            "f": cur_f,
+                            "op": "sprite",
+                            "t": tname,
+                            "who": side_target,
+                            "args": parsed_nums,
+                        })
+                elif cmd == "createvisualtask" and args:
+                    tname = args[0]
+                    pargs = [_parse_arg(a) for a in args[2:]]
+                    if tname in ("AnimTask_ShakeMon", "AnimTask_ShakeMon2", "AnimTask_ShakeMonInPlace", "AnimTask_ShakeTargetInPattern", "AnimTask_ShakeTargetBasedOnMovePowerOrDmg"):
+                        who = "target" if "Target" in tname or (pargs and pargs[0] == "target") else "attacker"
+                        dx = pargs[1] if len(pargs) > 1 and isinstance(pargs[1], int) else 3
+                        dy = pargs[2] if len(pargs) > 2 and isinstance(pargs[2], int) else 0
+                        steps.append({"f": cur_f, "op": "shakeMon", "who": who, "dx": dx, "dy": dy, "dur": 16})
+                    elif tname in ("AnimTask_ScaleMonAndRestore", "AnimTask_StretchTargetUp"):
+                        who = "target" if "Target" in tname or any(x == "target" for x in pargs) else "attacker"
+                        steps.append({"f": cur_f, "op": "scaleMon", "who": who, "dur": 18})
+                    elif tname in ("AnimTask_SwayMon", "AnimTask_HorizontalShake", "AnimTask_RotateMonSpriteToSide", "AnimTask_RotateMonToSideAndRestore"):
+                        who = "target" if any(x == "target" for x in pargs) else "attacker"
+                        steps.append({"f": cur_f, "op": "swayMon", "who": who, "dur": 18})
+                    elif tname in ("AnimTask_TranslateMonEllipticalRespectSide", "AnimTask_TranslateMonElliptical", "AnimTask_WindUpLunge"):
+                        steps.append({"f": cur_f, "op": "lunge", "who": "attacker"})
+                    elif tname == "AnimTask_StartSlidingBg":
+                        dx = pargs[0] if len(pargs) > 0 and isinstance(pargs[0], int) else -128
+                        dy = pargs[1] if len(pargs) > 1 and isinstance(pargs[1], int) else 0
+                        steps.append({"f": cur_f, "op": "slideBg", "dx": dx, "dy": dy})
+                    elif tname == "AnimTask_InvertScreenColor":
+                        steps.append({"f": cur_f, "op": "invert", "dur": 5})
+                    elif tname == "AnimTask_ShakeBattleTerrain":
+                        steps.append({"f": cur_f, "op": "shakeBg", "dur": 24})
+                    elif tname in ("AnimTask_BlendColorCycle", "AnimTask_BlendBattleAnimPal", "AnimTask_BlendMonInAndOut"):
+                        scope = "bg"
+                        if "F_PAL_ATTACKER" in rest or (pargs and pargs[0] == "attacker"):
+                            scope = "attacker"
+                        elif "F_PAL_TARGET" in rest or (pargs and pargs[0] == "target"):
+                            scope = "target"
+                        elif "F_PAL_BATTLERS" in rest:
+                            scope = "all"
+                        col = pargs[-1] if pargs and isinstance(pargs[-1], str) and pargs[-1].startswith("#") else "#ef4444"
+                        steps.append({"f": cur_f, "op": "blend", "col": col, "dur": 14, "scope": scope})
+                    elif tname in ("AnimTask_CreateRaindrops", "AnimTask_CreateSurfWave", "AnimTask_ElectricBolt", "AnimTask_VoltTackleBolt", "AnimTask_FrozenIceCube", "AnimTask_StatsChange", "AnimTask_Hail", "AnimTask_Hail2", "AnimTask_LoadSandstormBackground", "AnimTask_Splash", "AnimTask_FlameBurst", "AnimTask_MetallicShine", "AnimTask_MorningSunLightBeam", "AnimTask_CurseStretchingBlackBg", "AnimTask_SetGrayscaleOrOriginalPal", "AnimTask_DrawFallingWhiteLinesOnAttacker"):
+                        steps.append({"f": cur_f, "op": "task", "name": tname, "args": pargs})
+                elif cmd in ("playse", "playsewithpan", "waitplaysewithpan", "loopsewithpan", "panse", "panse_adjustall", "panse_adjustnone") and args:
+                    se = args[0]
+                    if se not in se_list:
+                        se_list.append(se)
+                    pan = "target" if len(args) > 1 and "TARGET" in args[1] else ("attacker" if len(args) > 1 and "ATTACKER" in args[1] else "center")
+                    wait_f = 0
+                    if cmd == "waitplaysewithpan" and len(args) >= 3 and isinstance(_parse_arg(args[2]), int):
+                        wait_f = int(_parse_arg(args[2]))
+                    steps.append({"f": cur_f + wait_f, "op": "se", "se": se, "pan": pan})
+            stack.remove(label)
+
+        _walk(entry_label, set(), [240])
+        return steps, max(24, min(110, cur_f + 14)), tags, first_bg, se_list
+
     move_anims: dict[str, Any] = {}
+    blocks = re.split(r"(?=^Move_[A-Za-z0-9_]+:)", asm_text, flags=re.M)
     for blk in blocks:
         hm = re.match(r"^(Move_[A-Za-z0-9_]+):", blk)
         if not hm:
@@ -947,33 +1469,84 @@ def _extract_particles_and_move_anims(all_gfx: dict[str, Path]) -> tuple[dict[st
         if label not in move_labels or label == "Move_NONE":
             continue
         mid = move_labels[label]
-        tags = []
-        for t in re.findall(r"loadspritegfx\s+(ANIM_TAG_[A-Z0-9_]+)", blk):
-            tslug = t.replace("ANIM_TAG_", "").lower()
-            if tslug in particles_meta and tslug not in tags:
-                tags.append(tslug)
+        steps, total_f, tags, first_bg, se_list = _compile_block(label)
+
         mon_move = None
-        if "gHorizontalLungeSpriteTemplate" in blk or "WindUpLunge" in blk:
+        if any(s["op"] == "lunge" for s in steps):
             mon_move = "lunge"
-        elif "gVerticalDipSpriteTemplate" in blk:
+        elif any(s["op"] == "dip" for s in steps):
             mon_move = "dip"
-        elif "AnimTask_SwayMon" in blk:
+        elif any(s["op"] == "swayMon" for s in steps):
             mon_move = "sway"
-        elif "AnimTask_ShakeMon" in blk:
+        elif any(s["op"] == "shakeMon" for s in steps):
             mon_move = "shake"
-        elif "AnimTask_ScaleMonAndRestore" in blk:
+        elif any(s["op"] == "scaleMon" for s in steps):
             mon_move = "scale"
 
-        is_target = "ANIM_TARGET" in blk
-        se_m = re.search(r"(?:playse|playsewithpan|loopsewithpan)\s+(SE_[A-Z0-9_]+)", blk)
+        full_text = blk + " " + " ".join(s.get("t", "") + " " + s.get("name", "") for s in steps)
+        is_target = any(s.get("who") == "target" for s in steps) or ("ANIM_TARGET" in full_text)
+        archetype = "impact"
+        if "Sword" in full_text or "Slash" in full_text or "Claw" in full_text or "Cut" in full_text:
+            archetype = "slash"
+        elif "Teeth" in full_text or "Bite" in full_text or "Crunch" in full_text:
+            archetype = "bite"
+        elif "Beam" in full_text or "HyperBeam" in full_text or "SolarBeam" in full_text or "IceBeam" in full_text:
+            archetype = "beam"
+        elif "Surf" in full_text or "Earthquake" in full_text or "Blizzard" in full_text or "HorizontalShake" in full_text or "Wave" in full_text:
+            archetype = "wave"
+        elif "Thunder" in full_text or "Bolt" in full_text or "FireBlast" in full_text or "Blast" in full_text or "Eruption" in full_text:
+            archetype = "pillar"
+        elif "Absorb" in full_text or "Leech" in full_text or "Drain" in full_text or "Recover" in full_text or "Healing" in full_text:
+            archetype = "drain"
+        elif "Orbit" in full_text or "Spore" in full_text or "Confuse" in full_text or "Petal" in full_text:
+            archetype = "orbit"
+        elif "Throw" in full_text or "Arc" in full_text or "Ember" in full_text or "WaterGun" in full_text or "Ball" in full_text or "Sludge" in full_text or "Rock" in full_text:
+            archetype = "projectile"
+        elif mon_move == "lunge":
+            archetype = "lunge"
+        elif first_bg or "Blend" in full_text or "Psychic" in full_text or "NightShade" in full_text:
+            archetype = "screen"
+
         move_anims[mid] = {
-            "tags": tags[:3],
+            "tags": tags[:6],
             "monMove": mon_move,
             "targetSide": is_target,
-            "se": se_m.group(1) if se_m else None,
+            "se": se_list[0] if se_list else None,
+            "seList": se_list[:4],
+            "archetype": archetype,
+            "bgTint": first_bg,
+            "durationFrames": total_f,
+            "steps": steps,
         }
 
-    return particles_meta, move_anims
+    status_anims: dict[str, Any] = {}
+    for s_key, s_label in [
+        ("psn", "Status_Poison"),
+        ("tox", "Status_Poison"),
+        ("brn", "Status_Burn"),
+        ("par", "Status_Paralysis"),
+        ("slp", "Status_Sleep"),
+        ("frz", "Status_Freeze"),
+        ("confuse", "Status_Confusion"),
+    ]:
+        st_steps, st_f, st_tags, st_bg, _ = _compile_block(s_label)
+        status_anims[s_key] = {"tags": st_tags, "bgTint": st_bg, "durationFrames": st_f, "steps": st_steps}
+
+    general_anims: dict[str, Any] = {}
+    for g_key, g_label in [
+        ("rain", "General_Rain"),
+        ("sun", "General_Sun"),
+        ("sandstorm", "General_Sandstorm"),
+        ("hail", "General_Hail"),
+        ("stats", "General_StatsChange"),
+        ("leech_seed", "General_LeechSeedDrain"),
+        ("wish", "General_WishHeal"),
+        ("hit", "General_MonHit"),
+    ]:
+        g_steps, g_f, g_tags, g_bg, _ = _compile_block(g_label)
+        general_anims[g_key] = {"tags": g_tags, "bgTint": g_bg, "durationFrames": g_f, "steps": g_steps}
+
+    return particles_meta, sprite_templates, move_anims, status_anims, general_anims
 
 
 def _extract_terrains() -> list[str]:
@@ -1077,10 +1650,11 @@ def convert_all() -> dict[str, Any]:
 
     species_names = _parse_species_names()
     move_names = _parse_move_names()
+    abilities_db = _parse_abilities(ability_ids)
     species_info = _parse_species_info(type_ids, growth_ids, ability_ids)
     moves_db = _parse_moves(type_ids, move_ids, move_names)
     learnsets = _parse_learnsets(move_ids)
-    tmhm_learnsets = _parse_tmhm_learnsets(move_ids, item_ids)
+    tmhm_learnsets, tm_item_to_move = _parse_tmhm_learnsets(move_ids, item_ids)
     tutor_learnsets = _parse_tutor_learnsets(move_ids)
     evolutions = _parse_evolutions()
     sp_to_dex, dex_entries = _parse_pokedex_fr()
@@ -1177,6 +1751,7 @@ def convert_all() -> dict[str, Any]:
             "slug": slug,
             "name": species_names.get(sp_const, slug.upper()),
             "baseStats": info["baseStats"],
+            "evYield": info["evYield"],
             "types": info["types"],
             "catchRate": info["catchRate"],
             "expYield": info["expYield"],
@@ -1228,6 +1803,8 @@ def convert_all() -> dict[str, Any]:
                 extracted_items += 1
 
         eff = item_effects.get(item_const, {})
+        hold_eff = item_row.get("holdEffect", "HOLD_EFFECT_NONE")
+        hold_param = int(item_row.get("holdEffectParam", 0))
         items_db[slug] = {
             "id": item_ids.get(item_const, 0),
             "slug": slug,
@@ -1238,16 +1815,30 @@ def convert_all() -> dict[str, Any]:
             "healHp": eff.get("healHp", 0),
             "revive": bool(eff.get("revive", False)),
             "cureStatus": eff.get("cureStatus", []),
+            "cureConfusion": bool(eff.get("cureConfusion", False)),
+            "cureInfatuation": bool(eff.get("cureInfatuation", False)),
             "sacredAsh": bool(eff.get("sacredAsh", False)),
             "levelUp": bool(eff.get("levelUp", False)),
             "evoStone": bool(eff.get("evoStone", False)),
+            "ppHeal": eff.get("ppHeal", 0),
+            "ppHealAll": bool(eff.get("ppHealAll", False)),
+            "ppUp": int(eff.get("ppUp", 0)),
+            "evStat": eff.get("evStat"),
+            "evAmount": int(eff.get("evAmount", 0)),
+            "battleBoost": eff.get("battleBoost"),
+            "holdEffect": hold_eff,
+            "holdEffectParam": hold_param,
+            "repelSteps": hold_param if "REPEL" in item_const else 0,
+            "tmMoveId": tm_item_to_move.get(slug),
+            "battleUsage": int(item_row.get("battleUsage", 0)),
             "ballMultiplier": ball_bonuses.get(slug, 0),
             "hasIcon": has_icon,
         }
 
     balls_meta = _extract_balls(all_gfx)
     trainer_gfx_meta, trainers_db = _extract_trainers(all_gfx, move_ids)
-    particles_meta, move_anims = _extract_particles_and_move_anims(all_gfx)
+    anim_bgs = _extract_anim_backgrounds()
+    particles_meta, sprite_templates, move_anims, status_anims, general_anims = _extract_particles_and_move_anims(all_gfx)
     terrains = _extract_terrains()
     npc_count, fx_count = _extract_overworld_npcs_and_fx()
     wild_zones = _parse_wild_encounters(set(species_db.keys()))
@@ -1265,10 +1856,15 @@ def convert_all() -> dict[str, Any]:
         "balls": balls_meta,
         "trainerGfx": trainer_gfx_meta,
         "trainers": trainers_db,
+        "animBgs": anim_bgs,
         "particles": particles_meta,
+        "spriteTemplates": sprite_templates,
         "moveAnims": move_anims,
+        "statusAnims": status_anims,
+        "generalAnims": general_anims,
         "terrains": terrains,
         "species": species_db,
+        "abilities": abilities_db,
         "moves": moves_by_id,
         "items": items_db,
         "wildZones": wild_zones,
@@ -1278,7 +1874,8 @@ def convert_all() -> dict[str, Any]:
     OUT_DATA.write_text(json.dumps(db, separators=(",", ":")), encoding="utf-8")
     print(
         f"Converted pokefirered v2 -> {len(species_db)} species ({extracted_species} normal+shiny+2f-icon sets, {len(sp_to_cry)} cries), "
-        f"{len(moves_by_id)} moves ({len(move_anims)} anim scripts), {len(particles_meta)} particles, "
+        f"{len(moves_by_id)} moves ({len(move_anims)} anim scripts, {len(sprite_templates)} sprite templates), "
+        f"{len(particles_meta)} particles, {len(anim_bgs)} anim bgs, "
         f"{len(balls_meta)} ball sheets, {len(trainers_db)} trainers ({trainer_gfx_meta['frontCount']} pics), "
         f"{len(terrains)} terrains, {npc_count} NPCs, {fx_count} field FX, {len(items_db)} items ({extracted_items} icons), "
         f"{len(wild_zones)} wild zones -> {OUT_DATA} ({OUT_DATA.stat().st_size // 1024} KB)"
