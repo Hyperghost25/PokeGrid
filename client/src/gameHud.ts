@@ -14,6 +14,14 @@ import {
   type TrainerProfile,
 } from './trainerProfile';
 import type { BuildingSpec, Direction, NpcSpec } from './types';
+import { PvpLinkClient } from './pvp/pvpClient';
+import {
+  applyPvpForcedSwitch,
+  createPvpSession,
+  resolvePvpTurn,
+  type PvpAction,
+  type PvpSessionState,
+} from './pvp/pvpSession';
 import { AnimationQueue, type Scheduler } from './presentation/animationQueue';
 import { BattleStageRenderer } from './presentation/battleRenderer';
 import { WasmBattleStage } from './presentation/wasmBattleStage';
@@ -173,6 +181,10 @@ export class GameHud {
           <img src="/assets/ui/v2/ui_btn_compass.png" alt="Spin" />
           <span id="fr-compass-lbl">SPIN</span>
         </button>
+        <button class="fr-icon-btn" id="fr-btn-pvp" title="Link Cable PVP Battle">
+          <img src="/assets/ui/ui_badge_spark.png" alt="PVP" />
+          <span>PVP</span>
+        </button>
       </div>
 
       <div class="fr-dialogue-wrap" id="fr-dialogue-wrap">
@@ -228,6 +240,10 @@ export class GameHud {
       this.sound.playSfx('ui_confirm');
       this.openModal('trainer');
     });
+    this.layer.querySelector('#fr-btn-pvp')!.addEventListener('click', () => {
+      this.sound.playSfx('ui_confirm');
+      this.openPvpLobby();
+    });
     this.modalOverlay.addEventListener('click', (e) => {
       if (e.target === this.modalOverlay && !this.forcedBattleSwitch) {
         this.closeModal();
@@ -237,6 +253,336 @@ export class GameHud {
 
   private saveProgress(): void {
     this.storage.setItem(SAVE_STORAGE_KEY, serializeGameState(this.store.state));
+  }
+
+  public openPvpLobby(): void {
+    if (this.isBattleActive) return;
+    this.activeModal = null;
+    this.modalWindow.className = 'fr-modal-window';
+    this.modalOverlay.classList.add('visible');
+
+    let activeLink: PvpLinkClient | null = null;
+    const closeLobby = () => {
+      activeLink?.leave();
+      activeLink = null;
+      this.closeModal();
+    };
+
+    const partyPills = this.party
+      .map((m) => `<span class="pg-pvp-mon-chip">${m.name} Lv${m.level}</span>`)
+      .join('');
+
+    this.modalBody.innerHTML = `
+      <div class="pg-pvp-lobby">
+        <div class="pg-pvp-head">
+          <strong>LINK CABLE PVP ARENA</strong>
+          <button type="button" class="fr-cmd-btn" id="pg-pvp-close">CLOSE</button>
+        </div>
+        <div class="pg-pvp-sub">Challenge a friend on another tab or LAN relay, or spar an AI Link opponent!</div>
+        <div class="pg-pvp-party-strip">${partyPills}</div>
+        <div class="pg-pvp-room-row">
+          <label for="pg-pvp-room">ROOM CODE</label>
+          <input id="pg-pvp-room" type="text" maxlength="8" value="GRID" />
+          <button type="button" class="fr-cmd-btn" id="pg-pvp-rand">RANDOM</button>
+        </div>
+        <div class="pg-pvp-actions">
+          <button type="button" class="fr-cmd-btn primary" id="pg-pvp-join">JOIN LINK ROOM</button>
+          <button type="button" class="fr-cmd-btn" id="pg-pvp-spar">LINK SPAR (AI)</button>
+        </div>
+        <div class="pg-pvp-status" id="pg-pvp-status">Ready to connect. Share a Room Code with Player 2!</div>
+      </div>
+    `;
+
+    const statusEl = this.modalBody.querySelector<HTMLElement>('#pg-pvp-status')!;
+    const roomInput = this.modalBody.querySelector<HTMLInputElement>('#pg-pvp-room')!;
+
+    this.modalBody.querySelector('#pg-pvp-close')?.addEventListener('click', closeLobby);
+    this.modalBody.querySelector('#pg-pvp-rand')?.addEventListener('click', () => {
+      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      let code = '';
+      for (let i = 0; i < 4; i++) code += chars[Math.floor(Math.random() * chars.length)];
+      roomInput.value = code;
+    });
+
+    this.modalBody.querySelector('#pg-pvp-join')?.addEventListener('click', () => {
+      const code = roomInput.value.trim().toUpperCase() || 'GRID';
+      roomInput.value = code;
+      activeLink?.leave();
+      activeLink = new PvpLinkClient({
+        onStatus: (s) => {
+          statusEl.textContent = s;
+        },
+        onPeerMatched: (peer, sharedSeed) => {
+          const link = activeLink;
+          activeLink = null;
+          this.closeModal();
+          const session = createPvpSession(
+            sharedSeed,
+            {
+              name: this.trainerProfile.name,
+              archetype: this.trainerProfile.archetype,
+              cardDataUrl: this.bakedCardDataUrl ?? undefined,
+            },
+            this.party,
+            peer.trainer,
+            peer.party
+          );
+          this.launchPvpBattle(session, link);
+        },
+        onPeerAction: () => {},
+        onPeerSwitch: () => {},
+        onPeerLeft: () => {
+          statusEl.textContent = `Opponent disconnected from room ${code}.`;
+        },
+      });
+      activeLink.joinRoom(
+        code,
+        {
+          name: this.trainerProfile.name,
+          archetype: this.trainerProfile.archetype,
+          cardDataUrl: this.bakedCardDataUrl ?? undefined,
+        },
+        this.party
+      );
+    });
+
+    this.modalBody.querySelector('#pg-pvp-spar')?.addEventListener('click', () => {
+      activeLink?.leave();
+      activeLink = null;
+      this.closeModal();
+      const mirrorParty = this.party.map((m) => structuredClone(m));
+      const session = createPvpSession(
+        Math.floor(Math.random() * 0x7fffffff) || 2025,
+        {
+          name: this.trainerProfile.name,
+          archetype: this.trainerProfile.archetype,
+          cardDataUrl: this.bakedCardDataUrl ?? undefined,
+        },
+        this.party,
+        { name: 'LINK RIVAL', archetype: 'ace' },
+        mirrorParty
+      );
+      this.launchPvpBattle(session, null);
+    });
+  }
+
+  private launchPvpBattle(session: PvpSessionState, linkClient: PvpLinkClient | null): void {
+    this.sound.unlock();
+    this.sound.playEncounterStart();
+    this.callbacks.onBattleStateChanged(true);
+
+    let pendingMyAction: PvpAction | null = null;
+    let pendingPeerAction: PvpAction | null = null;
+    let switchMode = false;
+
+    const cleanupPvp = (msg: string) => {
+      linkClient?.leave();
+      this.battleOverlay.classList.remove('visible');
+      this.battleOverlay.innerHTML = '';
+      this.callbacks.onBattleStateChanged(false);
+      this.callbacks.onToast(msg, 3000);
+    };
+
+    const tryAdvanceTurn = () => {
+      if (!pendingMyAction || !pendingPeerAction) {
+        renderPvpArena();
+        return;
+      }
+      const myAct = pendingMyAction;
+      const peerAct = pendingPeerAction;
+      pendingMyAction = null;
+      pendingPeerAction = null;
+      const res = resolvePvpTurn(this.engine.db, session, myAct, peerAct);
+
+      if (!linkClient && res.peerNeedsSwitch) {
+        const nextIdx = session.peerParty.findIndex((m) => m.hp > 0);
+        if (nextIdx !== -1) applyPvpForcedSwitch(session, 'peer', nextIdx);
+      }
+
+      renderPvpArena();
+      if (res.winner) {
+        window.setTimeout(() => {
+          const outcomeMsg =
+            res.winner === 'me'
+              ? `PVP Victory! Defeated ${session.peer.name}!`
+              : res.winner === 'peer'
+                ? `${session.peer.name} won the Link Battle!`
+                : 'Link Battle ended in a draw!';
+          cleanupPvp(outcomeMsg);
+        }, 1400);
+      }
+    };
+
+    const submitMyAction = (act: PvpAction) => {
+      if (session.winner || pendingMyAction) return;
+      pendingMyAction = act;
+      if (linkClient) {
+        linkClient.sendTurnAction(session.turn, act);
+      } else {
+        const aiMon = session.peerParty[session.peerActiveIdx];
+        const usable = aiMon.moves
+          .map((m, idx) => (m.pp > 0 ? idx : -1))
+          .filter((idx) => idx >= 0);
+        const pick = usable.length > 0 ? usable[Math.floor(Math.random() * usable.length)] : 0;
+        pendingPeerAction = { kind: 'move', moveIdx: pick };
+      }
+      tryAdvanceTurn();
+    };
+
+    if (linkClient) {
+      const anyLink = linkClient as unknown as { callbacks: Record<string, unknown> };
+      anyLink.callbacks.onPeerAction = (turn: number, action: PvpAction) => {
+        if (turn === session.turn) {
+          pendingPeerAction = action;
+          tryAdvanceTurn();
+        }
+      };
+      anyLink.callbacks.onPeerSwitch = (partyIdx: number) => {
+        applyPvpForcedSwitch(session, 'peer', partyIdx);
+        renderPvpArena();
+      };
+      anyLink.callbacks.onPeerLeft = () => {
+        if (!session.winner) {
+          session.winner = 'me';
+          session.log.push(`${session.peer.name} disconnected — you win by forfeit!`);
+          renderPvpArena();
+          window.setTimeout(() => cleanupPvp('Opponent disconnected — PVP Victory!'), 1200);
+        }
+      };
+    }
+
+    const renderPvpArena = () => {
+      const myMon = session.myParty[session.myActiveIdx];
+      const peerMon = session.peerParty[session.peerActiveIdx];
+      const myPct = Math.max(0, Math.round((myMon.hp / Math.max(1, myMon.maxHp)) * 100));
+      const peerPct = Math.max(0, Math.round((peerMon.hp / Math.max(1, peerMon.maxHp)) * 100));
+      const hpColor = (pct: number) => (pct <= 20 ? '#ef4444' : pct <= 50 ? '#eab308' : '#22c55e');
+
+      const dots = (party: typeof session.myParty) =>
+        party
+          .map((m) => `<span class="pg-pvp-ball ${m.hp > 0 ? 'alive' : 'fnt'}"></span>`)
+          .join('');
+
+      let cmdHtml = '';
+      if (session.winner) {
+        cmdHtml = `<div class="pg-pvp-wait">${session.winner === 'me' ? 'VICTORY!' : session.winner === 'peer' ? 'DEFEAT!' : 'DRAW!'}</div>`;
+      } else if (session.myNeedsSwitch) {
+        cmdHtml = `
+          <div class="pg-pvp-switch-grid">
+            ${session.myParty
+              .map((m, idx) =>
+                m.hp > 0 && idx !== session.myActiveIdx
+                  ? `<button type="button" class="pg-pvp-move-btn" data-pvp-fswitch="${idx}"><strong>${m.name}</strong><span>Lv${m.level} · ${m.hp}/${m.maxHp} HP</span></button>`
+                  : ''
+              )
+              .join('')}
+          </div>
+        `;
+      } else if (pendingMyAction) {
+        cmdHtml = `<div class="pg-pvp-wait">Waiting for ${session.peer.name}'s move...</div>`;
+      } else if (switchMode) {
+        cmdHtml = `
+          <div class="pg-pvp-switch-grid">
+            ${session.myParty
+              .map((m, idx) =>
+                m.hp > 0 && idx !== session.myActiveIdx
+                  ? `<button type="button" class="pg-pvp-move-btn" data-pvp-switch="${idx}"><strong>${m.name}</strong><span>Lv${m.level} · ${m.hp}/${m.maxHp} HP</span></button>`
+                  : ''
+              )
+              .join('')}
+            <button type="button" class="fr-cmd-btn" id="pg-pvp-back">BACK</button>
+          </div>
+        `;
+      } else {
+        cmdHtml = `
+          <div class="pg-pvp-moves-grid">
+            ${myMon.moves
+              .map(
+                (mv, idx) => `
+              <button type="button" class="pg-pvp-move-btn" data-pvp-move="${idx}" ${mv.pp <= 0 ? 'disabled' : ''}>
+                <strong>${mv.name}</strong>
+                <span>${mv.typeName.toUpperCase()} · PP ${mv.pp}/${mv.maxPp}</span>
+              </button>
+            `
+              )
+              .join('')}
+          </div>
+          <div class="pg-pvp-foot-btns">
+            <button type="button" class="fr-cmd-btn" id="pg-pvp-switch-tab">SWITCH</button>
+            <button type="button" class="fr-cmd-btn" id="pg-pvp-forfeit">FORFEIT</button>
+          </div>
+        `;
+      }
+
+      const recentLog = session.log.slice(-4).map((l) => `<div>${l}</div>`).join('');
+
+      this.battleOverlay.innerHTML = `
+        <div class="pg-pvp-arena">
+          <div class="pg-pvp-topbar">
+            <span>LINK BATTLE · TURN ${session.turn}</span>
+            <span>${session.me.name} vs ${session.peer.name}</span>
+          </div>
+          <div class="pg-pvp-stage">
+            <div class="pg-pvp-fighter enemy">
+              <div class="pg-pvp-hud-box">
+                <div class="pg-pvp-hud-row"><strong>${peerMon.name}</strong><span>Lv${peerMon.level}</span></div>
+                <div class="pg-pvp-hp-track"><div class="pg-pvp-hp-fill" style="width:${peerPct}%;background:${hpColor(peerPct)}"></div></div>
+                <div class="pg-pvp-balls">${dots(session.peerParty)}</div>
+              </div>
+              <img class="pg-pvp-sprite" src="${this.engine.getSpriteUrl(peerMon.species, 'front', false)}" alt="${peerMon.name}" />
+            </div>
+            <div class="pg-pvp-fighter player">
+              <img class="pg-pvp-sprite" src="${this.engine.getSpriteUrl(myMon.species, 'back', false)}" alt="${myMon.name}" />
+              <div class="pg-pvp-hud-box">
+                <div class="pg-pvp-hud-row"><strong>${myMon.name}</strong><span>Lv${myMon.level}</span></div>
+                <div class="pg-pvp-hp-track"><div class="pg-pvp-hp-fill" style="width:${myPct}%;background:${hpColor(myPct)}"></div></div>
+                <div class="pg-pvp-hp-num">${myMon.hp}/${myMon.maxHp} HP · ${dots(session.myParty)}</div>
+              </div>
+            </div>
+          </div>
+          <div class="pg-pvp-log">${recentLog}</div>
+          <div class="pg-pvp-cmd-panel">${cmdHtml}</div>
+        </div>
+      `;
+
+      this.battleOverlay.querySelectorAll<HTMLButtonElement>('[data-pvp-move]').forEach((b) => {
+        b.addEventListener('click', () => {
+          this.sound.playSfx('ui_confirm');
+          submitMyAction({ kind: 'move', moveIdx: Number(b.dataset.pvpMove) });
+        });
+      });
+      this.battleOverlay.querySelectorAll<HTMLButtonElement>('[data-pvp-switch]').forEach((b) => {
+        b.addEventListener('click', () => {
+          switchMode = false;
+          this.sound.playSfx('ui_confirm');
+          submitMyAction({ kind: 'switch', partyIdx: Number(b.dataset.pvpSwitch) });
+        });
+      });
+      this.battleOverlay.querySelectorAll<HTMLButtonElement>('[data-pvp-fswitch]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const idx = Number(b.dataset.pvpFswitch);
+          applyPvpForcedSwitch(session, 'me', idx);
+          linkClient?.sendForcedSwitch(idx);
+          renderPvpArena();
+        });
+      });
+      this.battleOverlay.querySelector('#pg-pvp-switch-tab')?.addEventListener('click', () => {
+        switchMode = true;
+        renderPvpArena();
+      });
+      this.battleOverlay.querySelector('#pg-pvp-back')?.addEventListener('click', () => {
+        switchMode = false;
+        renderPvpArena();
+      });
+      this.battleOverlay.querySelector('#pg-pvp-forfeit')?.addEventListener('click', () => {
+        submitMyAction({ kind: 'forfeit' });
+      });
+    };
+
+    void this.playEncounterTransition().then(() => {
+      this.battleOverlay.classList.add('visible');
+      renderPvpArena();
+    });
   }
 
   public bindCompassAction(handler: () => void): void {

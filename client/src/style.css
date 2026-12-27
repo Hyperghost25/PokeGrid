@@ -2851,3 +2851,248 @@ canvas {
   background: #fef9c3;
   border-color: #d97706;
 }
+
+/* Link Cable PVP Lobby & Battle Arena */
+.pg-pvp-lobby {
+  padding: 16px;
+  display: grid;
+  gap: 12px;
+}
+
+.pg-pvp-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-weight: 900;
+  font-size: 15px;
+}
+
+.pg-pvp-sub {
+  font-size: 12px;
+  color: #475569;
+}
+
+.pg-pvp-party-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pg-pvp-mon-chip {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: #1e293b;
+}
+
+.pg-pvp-room-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pg-pvp-room-row label {
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.pg-pvp-room-row input {
+  width: 110px;
+  padding: 6px 8px;
+  border: 2px solid #334155;
+  border-radius: 6px;
+  font: inherit;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+
+.pg-pvp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pg-pvp-status {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  font-size: 12px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.pg-pvp-arena {
+  position: fixed;
+  inset: 0;
+  background: linear-gradient(180deg, #1e293b 0%, #0f172a 100%);
+  color: #f8fafc;
+  display: grid;
+  grid-template-rows: auto 1fr auto auto;
+  padding: 12px;
+  gap: 10px;
+  max-width: 760px;
+  margin: 0 auto;
+}
+
+.pg-pvp-topbar {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 800;
+  padding: 6px 10px;
+  background: rgba(15, 23, 42, 0.85);
+  border: 2px solid #475569;
+  border-radius: 8px;
+}
+
+.pg-pvp-stage {
+  background: linear-gradient(180deg, #bae6fd 0%, #dcfce7 68%, #86efac 100%);
+  border: 3px solid #334155;
+  border-radius: 10px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  color: #0f172a;
+}
+
+.pg-pvp-fighter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.pg-pvp-hud-box {
+  background: #fffbeb;
+  border: 2px solid #334155;
+  border-radius: 8px;
+  padding: 8px 10px;
+  min-width: 170px;
+  max-width: 240px;
+  flex: 1;
+}
+
+.pg-pvp-hud-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+
+.pg-pvp-hp-track {
+  height: 8px;
+  background: #cbd5e1;
+  border-radius: 999px;
+  overflow: hidden;
+  border: 1px solid #334155;
+}
+
+.pg-pvp-hp-fill {
+  height: 100%;
+  transition: width 0.25s ease;
+}
+
+.pg-pvp-hp-num {
+  font-size: 11px;
+  font-weight: 700;
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pg-pvp-balls {
+  display: flex;
+  gap: 4px;
+  margin-top: 5px;
+}
+
+.pg-pvp-ball {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1.5px solid #1e293b;
+}
+
+.pg-pvp-ball.alive {
+  background: #ef4444;
+}
+
+.pg-pvp-ball.fnt {
+  background: #94a3b8;
+}
+
+.pg-pvp-sprite {
+  width: 96px;
+  height: 96px;
+  image-rendering: pixelated;
+  object-fit: contain;
+}
+
+.pg-pvp-log {
+  background: #0f172a;
+  border: 2px solid #475569;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  min-height: 54px;
+}
+
+.pg-pvp-cmd-panel {
+  background: #f8fafc;
+  color: #0f172a;
+  border: 3px solid #334155;
+  border-radius: 10px;
+  padding: 10px;
+}
+
+.pg-pvp-moves-grid,
+.pg-pvp-switch-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+
+.pg-pvp-move-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 2px solid #334155;
+  background: #ffffff;
+  color: #0f172a;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.pg-pvp-move-btn:hover:not(:disabled) {
+  background: #fef9c3;
+  border-color: #d97706;
+}
+
+.pg-pvp-move-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.pg-pvp-foot-btns {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.pg-pvp-wait {
+  text-align: center;
+  font-weight: 800;
+  padding: 14px;
+}
