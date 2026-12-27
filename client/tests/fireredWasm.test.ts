@@ -175,3 +175,52 @@ test('firered.wasm cleanly starts and completes a 2nd consecutive wild battle wi
   assert.equal(input, HostInputMode.OVER);
   assert.equal(wasm.getBattleOutcome(), BattleOutcome.WON);
 });
+
+test('firered.wasm applies Potion and Ether in battle and syncs HP, PP, and bag counts back', async () => {
+  const wasm = await FireRedWasmEngine.fromBytes(wasmBytes);
+  wasm.reset(123);
+
+  const state = createInitialGameState(createDefaultProfile(), db, makeSeededRng());
+  const pika = createMon(db, 'pikachu', 25, undefined, makeSeededRng());
+  pika.moves = [toMoveSlot(db, db.moves['87']!)]; // Thunder (10 PP)
+  pika.moves[0]!.pp = 3;
+  pika.hp = Math.max(1, pika.maxHp - 18);
+  const damagedHp = pika.hp;
+  state.party = [pika];
+  state.bag.items.potion = 2;
+  state.bag.items.ether = 2;
+
+  wasm.syncStateToWasm(state, db);
+  wasm.setEnemyMon(0, db.species['pidgey']!.id, 4, [33]); // Tackle
+  wasm.startWildBattle('grass');
+
+  // Turn 1: Use Potion (ITEM_POTION = 13)
+  let input = wasm.stepUntilInput(600);
+  assert.equal(input, HostInputMode.ACTION);
+  wasm.submitInput(HostInputMode.ACTION, 1, 0); // BAG
+  input = wasm.stepUntilInput(200);
+  assert.equal(input, HostInputMode.BAG);
+  const potionId = db.items['potion']!.id;
+  wasm.submitInput(HostInputMode.BAG, potionId, 0);
+
+  // Wait for enemy turn -> Turn 2 ACTION
+  input = wasm.stepUntilInput(1000);
+  assert.equal(input, HostInputMode.ACTION);
+
+  // Turn 2: Use Ether (moveIdx 0 packed in high byte: (0 << 8) | 0)
+  wasm.submitInput(HostInputMode.ACTION, 1, 0); // BAG
+  input = wasm.stepUntilInput(200);
+  assert.equal(input, HostInputMode.BAG);
+  const etherId = db.items['ether']!.id;
+  wasm.submitInput(HostInputMode.BAG, etherId, 0);
+
+  input = wasm.stepUntilInput(1000);
+  assert.equal(input, HostInputMode.ACTION);
+
+  // Sync live state back and verify Potion + Ether took effect
+  wasm.syncWasmToState(state, db, BattleOutcome.NONE);
+  assert.equal(state.bag.items.potion, 1, 'Potion count should decrement 2 -> 1');
+  assert.equal(state.bag.items.ether, 1, 'Ether count should decrement 2 -> 1');
+  assert.equal(state.party[0]!.moves[0]!.pp, 10, 'Ether should restore Thunder PP 3 -> 10');
+  assert.ok(state.party[0]!.hp > damagedHp, 'Potion should have healed HP above damaged start');
+});

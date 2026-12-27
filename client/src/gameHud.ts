@@ -622,6 +622,10 @@ export class GameHud {
               return;
             }
             if (this.bagOpenedFromBattle && this.isBattleActive) {
+              if (this.wasmStage && (slug === 'ether' || slug === 'max_ether' || slug === 'leppa_berry')) {
+                this.openMoveSelectForItem(slug, i);
+                return;
+              }
               this.closeModal();
               if (this.wasmStage) {
                 const itemId = resolveItemId(this.engine.db, slug);
@@ -1004,6 +1008,56 @@ export class GameHud {
     return this.wasmEnginePromise;
   }
 
+  private openMoveSelectForItem(slug: string, partyIdx: number): void {
+    const mon = this.party[partyIdx];
+    if (!mon || !this.wasmStage) return;
+    const itemName = itemDisplayName(this.engine.db, slug);
+    const rows = mon.moves
+      .map(
+        (m, mIdx) =>
+          `<button class="pg-move-pick-btn" data-move-idx="${mIdx}"><span>${m.name}</span><span>PP ${m.pp}/${m.maxPp}</span></button>`
+      )
+      .join('');
+    this.modalBody.innerHTML = `
+      <div style="padding:12px 14px;">
+        <div style="font-weight:800;margin-bottom:6px;">Restore PP of which move with ${itemName}?</div>
+        <div class="pg-move-pick-list">${rows}</div>
+        <button id="pg-move-pick-back" class="fr-cmd-btn">BACK</button>
+      </div>
+    `;
+    this.modalBody.querySelector('#pg-move-pick-back')?.addEventListener('click', () => {
+      this.sound.playSfx('ui_cancel');
+      this.renderModal();
+    });
+    this.modalBody.querySelectorAll<HTMLButtonElement>('[data-move-idx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const moveIdx = Number(btn.dataset.moveIdx);
+        const itemId = resolveItemId(this.engine.db, slug);
+        this.sound.playSfx('ui_confirm');
+        this.closeModal();
+        this.wasmStage?.submitBagItem(itemId, partyIdx, moveIdx);
+      });
+    });
+  }
+
+  private playEncounterTransition(): Promise<void> {
+    if (typeof document === 'undefined') return Promise.resolve();
+    const fx = document.createElement('div');
+    fx.className = 'pg-encounter-transition';
+    for (let i = 0; i < 8; i++) {
+      const bar = document.createElement('div');
+      bar.className = 'pg-encounter-shutter';
+      fx.appendChild(bar);
+    }
+    document.body.appendChild(fx);
+    return new Promise((resolve) => {
+      window.setTimeout(() => {
+        fx.remove();
+        resolve();
+      }, 560);
+    });
+  }
+
   private launchWasmStage(wasm: FireRedWasmEngine, isTrainer: boolean): void {
     this.closeModal();
     this.closeDialogue();
@@ -1076,12 +1130,13 @@ export class GameHud {
     this.wasmLoading = true;
     this.sound.unlock();
     this.sound.playEncounterStart();
-    this.battleOverlay.classList.add('visible');
     this.callbacks.onBattleStateChanged(true);
-    this.battleOverlay.innerHTML = `<div style="position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000;color:#f8f8f8;font:16px/1.4 'FireRedPixel', monospace;z-index:60;">Loading FireRed battle...</div>`;
+    const transitionDone = this.playEncounterTransition();
 
-    void this.getWasmEngine()
-      .then((wasm) => {
+    void Promise.all([this.getWasmEngine(), transitionDone])
+      .then(([wasm]) => {
+        this.battleOverlay.classList.add('visible');
+        this.battleOverlay.innerHTML = '';
         this.wasmLoading = false;
         wasm.syncStateToWasm(this.store.state, this.engine.db);
         wasm.setEnemyMon(0, enemySpeciesId, targetLevel, rolled ? rolled.moves.map((m) => m.moveId) : []);
@@ -1089,6 +1144,7 @@ export class GameHud {
         this.launchWasmStage(wasm, false);
       })
       .catch((err) => {
+        this.battleOverlay.classList.add('visible');
         this.wasmLoading = false;
         console.error('[PokeGrid] FireRed WASM battle failed to load/start', err);
         const msg = err instanceof Error ? err.message : String(err);
@@ -1117,11 +1173,13 @@ export class GameHud {
     this.wasmLoading = true;
     this.sound.unlock();
     this.sound.playEncounterStart();
-    this.battleOverlay.classList.add('visible');
     this.callbacks.onBattleStateChanged(true);
+    const transitionDone = this.playEncounterTransition();
 
-    void this.getWasmEngine()
-      .then((wasm) => {
+    void Promise.all([this.getWasmEngine(), transitionDone])
+      .then(([wasm]) => {
+        this.battleOverlay.classList.add('visible');
+        this.battleOverlay.innerHTML = '';
         this.wasmLoading = false;
         wasm.syncStateToWasm(this.store.state, this.engine.db);
         if (trainerId !== null) {

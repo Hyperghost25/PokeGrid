@@ -310,8 +310,9 @@ export class WasmBattleStage {
     this.rafId = requestAnimationFrame((ts) => this.tick(ts));
   }
 
-  public submitBagItem(itemId: number, partyIdx = 0): void {
-    this.wasm.submitInput(HostInputMode.BAG, itemId, partyIdx);
+  public submitBagItem(itemId: number, partyIdx = 0, moveIdx = 0): void {
+    const packed = (partyIdx & 0xff) | ((moveIdx & 0xff) << 8);
+    this.wasm.submitInput(HostInputMode.BAG, itemId, packed);
     this.pausedForModal = false;
     this.syncLowerHud(true);
   }
