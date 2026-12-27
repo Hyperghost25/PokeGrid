@@ -150,6 +150,21 @@ test('Overworld: Water/Fishing encounters, Repel filtering, 5-step Poison tick, 
   }
   assert.ok(hitsIllum > hitsStench);
 
+  // No chained encounters right after a battle (RestartWildEncounterImmunitySteps)
+  const immune = new WildEncounterRateTracker();
+  const alwaysHit = { next: () => 0 };
+  immune.applyBattleImmunity(20, mon('pikachu', 10));
+  for (let i = 0; i < 6; i++) {
+    assert.equal(immune.shouldTrigger(20, mon('pikachu', 10), false, alwaysHit), false);
+  }
+  assert.equal(immune.shouldTrigger(20, mon('pikachu', 10), false, alwaysHit), true);
+
+  // Entering grass from another surface honors the 60% global encounter dice roll
+  const entering = new WildEncounterRateTracker();
+  assert.equal(entering.shouldTrigger(20, mon('pikachu', 10), false, alwaysHit, true), true);
+  const blocked = new WildEncounterRateTracker();
+  assert.equal(blocked.shouldTrigger(20, mon('pikachu', 10), false, { next: () => 0.7 }, true), false);
+
   // Mart & PC Box
   const store = new GameStore(createDefaultProfile({ hasCompletedOnboarding: true }), db, seeded(1));
   const startMoney = store.money;

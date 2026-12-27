@@ -215,6 +215,7 @@ export interface TrainerMonSpec {
 }
 
 export interface TrainerRecord {
+  id?: number;
   slug: string;
   name: string;
   class: string;

@@ -885,6 +885,14 @@ def _extract_cries(valid_species: dict[str, int]) -> dict[str, str]:
             cry_sym_to_wav[m.group(1)] = wav_p
 
     cry_consts = _parse_defines(DECOMP / "include/constants/hoenn_cries.h", "CRY_")
+    if not cry_consts:
+        hc_text = _strip_c_comments((DECOMP / "include/constants/hoenn_cries.h").read_text(encoding="utf-8"))
+        next_val = 0
+        for m in re.finditer(r"\b(CRY_[A-Z0-9_]+)\s*(?:=\s*(\d+))?", hc_text):
+            if m.group(2) is not None:
+                next_val = int(m.group(2))
+            cry_consts[m.group(1)] = next_val
+            next_val += 1
     cry_ids_text = _strip_c_comments((DECOMP / "src/data/pokemon/cry_ids.h").read_text(encoding="utf-8"))
     hoenn_map: dict[str, int] = {}
     for m in re.finditer(r"\[(SPECIES_[A-Z0-9_]+)\s*-\s*HOENN_MON_SPECIES_START\]\s*=\s*(CRY_[A-Z0-9_]+)", cry_ids_text):
@@ -1030,6 +1038,7 @@ def _extract_trainers(all_gfx: dict[str, Path], move_ids: dict[str, int]) -> tup
             money_tbl[tcls] = int(mult)
 
     tr_text = _strip_c_comments((DECOMP / "src/data/trainers.h").read_text(encoding="utf-8"))
+    trainer_ids = _parse_defines(DECOMP / "include/constants/opponents.h", "TRAINER_")
     tr_m = re.search(r"gTrainers\[\]\s*=\s*\{(.*)\};", tr_text, re.S)
     trainers_out: dict[str, Any] = {}
     if tr_m:
@@ -1053,6 +1062,7 @@ def _extract_trainers(all_gfx: dict[str, Path], move_ids: dict[str, int]) -> tup
             tclass_const = cm.group(1) if cm else "PKMN_TRAINER"
             slug = tkey.replace("TRAINER_", "").lower()
             trainers_out[slug] = {
+                "id": trainer_ids.get(tkey, 0),
                 "slug": slug,
                 "name": name,
                 "class": tclass_const.replace("_", " ").title(),

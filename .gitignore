@@ -42,3 +42,10 @@ validation_report.png
 /cache/
 client/public/world.json
 client/public/assets/real_satellite_overlay.png
+
+# Generated pokefirered WASM intermediates & compiled binary
+firered_wasm/gen/
+firered_wasm/obj/
+firered_wasm/tools/
+client/public/wasm/
+client/public/assets/fonts/

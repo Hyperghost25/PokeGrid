@@ -1,4 +1,5 @@
 import { BattleSoundEngine } from './audio/soundEngine';
+import { FireRedBgm } from './audio/fireredWasmAudio';
 import { getUsableMoveIndices } from './core/battleAI';
 import type { BattleVisualEvent } from './core/battleEvents';
 import { isWildAllowedByRepel, WildEncounterRateTracker } from './core/overworld';
@@ -15,6 +16,14 @@ import {
 import type { BuildingSpec, Direction } from './types';
 import { AnimationQueue, type Scheduler } from './presentation/animationQueue';
 import { BattleStageRenderer } from './presentation/battleRenderer';
+import { WasmBattleStage } from './presentation/wasmBattleStage';
+import {
+  BattleOutcome,
+  FireRedWasmEngine,
+  resolveItemId,
+  resolveSpeciesId,
+  resolveTrainerId,
+} from './wasm/fireredWasmClient';
 import {
   bagModalHtml,
   martModalHtml,
@@ -78,6 +87,7 @@ export class GameHud {
   private readonly battleRenderer: BattleStageRenderer;
   private readonly storage: StorageAdapter;
   private readonly encounterTracker = new WildEncounterRateTracker();
+  private wasInTallGrass = false;
 
   public get party(): MonInstance[] { return this.store.party; }
   public get bag(): BagInventory { return this.store.bag; }
@@ -112,6 +122,14 @@ export class GameHud {
   private selectedMoveIdx = 0;
   private isAnimatingBattle = false;
   private activeTrainerBadgeId: string | null = null;
+  private wasmEnginePromise: Promise<FireRedWasmEngine> | null = null;
+  private wasmStage: WasmBattleStage | null = null;
+  private wasmLoading = false;
+  private wasmIsTrainerBattle = false;
+
+  private get isBattleActive(): boolean {
+    return Boolean(this.wasmLoading || this.wasmStage || this.battleEnemy);
+  }
 
   constructor(
     rootContainer: HTMLElement,
@@ -190,6 +208,11 @@ export class GameHud {
         this.selectedMoveIdx = idx;
       },
     });
+    void this.getWasmEngine().catch(() => {});
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pointerdown', () => this.sound.unlock(), { once: true, capture: true });
+      window.addEventListener('keydown', () => this.sound.unlock(), { once: true, capture: true });
+    }
 
     this.layer.querySelector('#fr-btn-party')!.addEventListener('click', () => {
       this.sound.playSfx('ui_confirm');
@@ -236,6 +259,21 @@ export class GameHud {
     this.zoneSubEl.textContent = `GRID (${row}, ${col}) · ${facing.toUpperCase()}${repelTag}`;
   }
 
+  /** Plays the canonical FireRed overworld track for the current surface. */
+  public setOverworldMusic(sem: number): void {
+    const song =
+      sem === 2 // SEM_TALL_GRASS
+        ? FireRedBgm.VIRIDIAN_FOREST
+        : sem === 5 // SEM_ROAD_MAIN
+          ? FireRedBgm.ROUTE_3
+          : sem === 7 // SEM_ROAD_PATH
+            ? FireRedBgm.ROUTE_24
+            : sem === 1 // SEM_WATER
+              ? FireRedBgm.ROUTE_11
+              : FireRedBgm.ROUTE_1;
+    this.sound.setOverworldSong(song);
+  }
+
   public recordStep(): { repelExpired: boolean; poisonFainted: string[] } {
     const res = this.store.recordStep();
     if (res.repelExpired) {
@@ -256,12 +294,15 @@ export class GameHud {
 
   /** Authentic FireRed tall grass step check honoring Repel, Cleanse Tag, Illuminate & Stench. */
   public checkGrassEncounterStep(inTallGrass: boolean): boolean {
+    const enteringGrass = inTallGrass && !this.wasInTallGrass;
+    this.wasInTallGrass = inTallGrass;
     if (!inTallGrass || this.isOverlayOpen()) return false;
     const triggered = this.encounterTracker.shouldTrigger(
       20,
       this.store.activeLead,
       this.store.repelSteps > 0,
-      this.engine.rng
+      this.engine.rng,
+      enteringGrass
     );
     if (!triggered) return false;
     const candidate = this.engine.rollWildEncounter('MAP_ROUTE1');
@@ -277,7 +318,7 @@ export class GameHud {
   }
 
   public isOverlayOpen(): boolean {
-    return this.activeModal !== null || this.battleEnemy !== null || this.isDialogueOpen();
+    return this.activeModal !== null || this.isBattleActive || this.isDialogueOpen();
   }
 
   public closeDialogue(): void {
@@ -510,7 +551,9 @@ export class GameHud {
         if (this.partyContext === 'bag-item' || this.partyReturnToBag) {
           this.returnToBag();
         } else {
+          const wasWasmSwitch = this.partyContext === 'battle-switch' && this.wasmStage !== null;
           this.closeModal();
+          if (wasWasmSwitch) this.wasmStage?.submitSwitch(6);
         }
       };
 
@@ -530,8 +573,13 @@ export class GameHud {
               this.callbacks.onToast('Out of that item!');
               return;
             }
-            if (this.bagOpenedFromBattle && this.battleEnemy) {
+            if (this.bagOpenedFromBattle && this.isBattleActive) {
               this.closeModal();
+              if (this.wasmStage) {
+                const itemId = resolveItemId(this.engine.db, slug);
+                this.wasmStage.submitBagItem(itemId, i);
+                return;
+              }
               void this.runBattleTurn({ kind: 'item', itemSlug: slug, partyIdx: i });
               return;
             }
@@ -548,9 +596,14 @@ export class GameHud {
           }
 
           // Mode 2: Switch active lead in battle
-          if (this.partyContext === 'battle-switch' && this.battleEnemy) {
+          if (this.partyContext === 'battle-switch' && this.isBattleActive) {
             if (picked.hp <= 0) {
               this.callbacks.onToast(`${picked.name} has no energy left!`);
+              return;
+            }
+            if (this.wasmStage) {
+              this.closeModal();
+              this.wasmStage.submitSwitch(i);
               return;
             }
             if (i === 0) {
@@ -654,16 +707,17 @@ export class GameHud {
         this.bagOpenedFromBattle &&
         Boolean(activeRec && (activeRec.levelUp || activeRec.evoStone || activeRec.repelSteps || activeRec.sacredAsh));
 
+      const isTrainerCtx = this.wasmIsTrainerBattle || Boolean(this.store.battle?.isTrainer);
       const canUseInContext =
         Boolean(activeEntry && activeEntry.count > 0) &&
         !isOverworldBlocked &&
         !isBattleBlocked &&
-        (activeEntry?.kind === 'items' || (activeEntry?.kind === 'balls' && this.bagOpenedFromBattle && !this.store.battle?.isTrainer));
+        (activeEntry?.kind === 'items' || (activeEntry?.kind === 'balls' && this.bagOpenedFromBattle && !isTrainerCtx));
 
       const useLabel =
         activeEntry?.kind === 'balls'
           ? this.bagOpenedFromBattle
-            ? this.store.battle?.isTrainer
+            ? isTrainerCtx
               ? 'TRAINER'
               : 'THROW'
             : 'BATTLE ONLY'
@@ -683,7 +737,9 @@ export class GameHud {
 
       this.modalBody.querySelector('#fr-modal-close')!.addEventListener('click', () => {
         this.sound.playSfx('ui_cancel');
+        const wasWasmBag = this.bagOpenedFromBattle && this.wasmStage !== null;
         this.closeModal();
+        if (wasWasmBag) this.wasmStage?.submitBagItem(0, 0);
       });
 
       this.modalBody.querySelectorAll<HTMLButtonElement>('[data-pocket]').forEach((btn) => {
@@ -708,11 +764,11 @@ export class GameHud {
           return;
         }
         if (entry.kind === 'balls') {
-          if (!this.bagOpenedFromBattle || !this.battleEnemy) {
+          if (!this.bagOpenedFromBattle || !this.isBattleActive) {
             this.callbacks.onToast('Save Capture Balls for wild encounters!');
             return;
           }
-          if (this.store.battle?.isTrainer) {
+          if (this.wasmIsTrainerBattle || this.store.battle?.isTrainer) {
             this.callbacks.onToast("The TRAINER blocked the BALL! Don't be a thief!");
             return;
           }
@@ -737,6 +793,10 @@ export class GameHud {
             return;
           }
           this.closeModal();
+          if (this.wasmStage) {
+            this.wasmStage.submitBagItem(resolveItemId(this.engine.db, 'poke_doll'), 0);
+            return;
+          }
           void this.runBattleTurn({ kind: 'item', itemSlug: 'poke_doll', partyIdx: 0 });
           return;
         }
@@ -746,6 +806,10 @@ export class GameHud {
             return;
           }
           this.closeModal();
+          if (this.wasmStage) {
+            this.wasmStage.submitBagItem(resolveItemId(this.engine.db, entry.slug), 0);
+            return;
+          }
           void this.runBattleTurn({ kind: 'item', itemSlug: entry.slug, partyIdx: 0 });
           return;
         }
@@ -872,29 +936,150 @@ export class GameHud {
   }
 
   private throwBallInBattle(capType: string): void {
-    if (!this.battleEnemy) {
+    if (!this.isBattleActive) {
       this.callbacks.onToast('Out of those Balls!');
       return;
     }
     this.closeModal();
+    if (this.wasmStage) {
+      const itemId = resolveItemId(this.engine.db, capType);
+      this.wasmStage.submitBagItem(itemId, 0);
+      return;
+    }
     void this.runBattleTurn({ kind: 'ball', ballSlug: capType });
   }
 
-  public startWildEncounter(forcedSpecies?: string, forcedLevel?: number, terrain = 'grass'): void {
-    const started = this.store.beginBattle(forcedSpecies, forcedLevel, terrain);
-    if (!started) return;
+  private getWasmEngine(): Promise<FireRedWasmEngine> {
+    if (!this.wasmEnginePromise) {
+      this.wasmEnginePromise = FireRedWasmEngine.loadFromUrl('/wasm/firered.wasm');
+    }
+    return this.wasmEnginePromise;
+  }
+
+  private launchWasmStage(wasm: FireRedWasmEngine, isTrainer: boolean): void {
+    this.closeModal();
+    this.closeDialogue();
+    this.wasmIsTrainerBattle = isTrainer;
+    this.sound.wasmAudio.pauseForBattle();
+    this.battleOverlay.classList.add('visible');
+    this.callbacks.onBattleStateChanged(true);
+    this.wasmStage = new WasmBattleStage(this.battleOverlay, wasm, this.engine.db, this.sound, {
+      onNeedBag: () => {
+        wasm.syncWasmToState(this.store.state, this.engine.db, BattleOutcome.NONE);
+        this.openBag(true);
+      },
+      onNeedSwitch: () => {
+        wasm.syncWasmToState(this.store.state, this.engine.db, BattleOutcome.NONE);
+        this.openPartyScreen('battle-switch', { forced: wasm.isForcedSwitch() });
+      },
+      onBattleFinished: (outcome) => this.finishWasmBattle(wasm, outcome),
+    });
+    this.wasmStage.mount();
+  }
+
+  private finishWasmBattle(wasm: FireRedWasmEngine, outcome: BattleOutcome): void {
+    wasm.syncWasmToState(this.store.state, this.engine.db, outcome);
+    let msg = 'Battle finished!';
+    if (outcome === BattleOutcome.WON) {
+      let badgeMsg = '';
+      if (this.wasmIsTrainerBattle && this.activeTrainerBadgeId && this.store.earnBadge(this.activeTrainerBadgeId)) {
+        const b = this.badges.find((x) => x.id === this.activeTrainerBadgeId);
+        if (b) badgeMsg = ` Earned the ${b.name}!`;
+      }
+      msg = `Victory!${badgeMsg}`;
+    } else if (outcome === BattleOutcome.CAUGHT) {
+      msg = 'Gotcha! Caught a wild POKéMON!';
+    } else if (outcome === BattleOutcome.RAN || outcome === BattleOutcome.PLAYER_TELEPORTED) {
+      msg = 'Got away safely!';
+    } else if (outcome === BattleOutcome.LOST) {
+      this.store.healParty(false);
+      msg = 'You scurried back to heal your team...';
+    }
+    this.wasmStage?.unmount();
+    this.wasmStage = null;
+    this.sound.wasmAudio.resumeAfterBattle();
+    this.wasmLoading = false;
+    this.wasmIsTrainerBattle = false;
     this.activeTrainerBadgeId = null;
-    this.beginBattlePresentation(started.enemy, started.events ?? [], terrain);
+    this.closeModal();
+    this.battleOverlay.classList.remove('visible');
+    this.callbacks.onBattleStateChanged(false);
+    this.saveProgress();
+    this.callbacks.onToast(msg, 2800);
+  }
+
+  public startWildEncounter(forcedSpecies?: string, forcedLevel?: number, terrain = 'grass'): void {
+    if (this.isBattleActive) return;
+    const rolled = forcedSpecies ? null : this.engine.rollWildEncounter();
+    const targetSpecies = forcedSpecies ?? rolled?.species ?? 'pidgey';
+    const targetLevel = forcedLevel ?? rolled?.level ?? 5;
+    const enemySpeciesId = resolveSpeciesId(this.engine.db, targetSpecies);
+    this.activeTrainerBadgeId = null;
+    this.encounterTracker.applyBattleImmunity(20, this.store.activeLead);
+    this.wasmLoading = true;
+    this.sound.unlock();
+    this.sound.playEncounterStart();
+    this.battleOverlay.classList.add('visible');
+    this.callbacks.onBattleStateChanged(true);
+    this.battleOverlay.innerHTML = `<div style="position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000;color:#f8f8f8;font:16px/1.4 'FireRedPixel', monospace;z-index:60;">Loading FireRed battle...</div>`;
+
+    void this.getWasmEngine()
+      .then((wasm) => {
+        this.wasmLoading = false;
+        wasm.syncStateToWasm(this.store.state, this.engine.db);
+        wasm.setEnemyMon(0, enemySpeciesId, targetLevel, rolled ? rolled.moves.map((m) => m.moveId) : []);
+        wasm.startWildBattle(terrain);
+        this.launchWasmStage(wasm, false);
+      })
+      .catch((err) => {
+        this.wasmLoading = false;
+        console.error('[PokeGrid] FireRed WASM battle failed to load/start', err);
+        const msg = err instanceof Error ? err.message : String(err);
+        this.battleOverlay.innerHTML = `<div style="position:fixed;inset:0;display:flex;flex-direction:column;gap:12px;align-items:center;justify-content:center;background:#000;color:#f8f8f8;font:16px/1.4 monospace;z-index:60;padding:24px;text-align:center;"><div>FireRed WASM battle failed to start.</div><div style="font-size:12px;opacity:.85;max-width:720px;white-space:pre-wrap;">${msg}</div><button id="fr-wasm-fail-close" style="padding:10px 16px;font:inherit;">Close</button></div>`;
+        this.battleOverlay.querySelector('#fr-wasm-fail-close')?.addEventListener('click', () => {
+          this.battleOverlay.classList.remove('visible');
+          this.battleOverlay.innerHTML = '';
+          this.callbacks.onBattleStateChanged(false);
+        });
+      });
   }
 
   public startTrainerBattle(trainerSlug: string, terrain = 'building', badgeId?: string): void {
-    const started = this.store.beginTrainerBattle(trainerSlug, terrain);
-    if (!started) {
-      this.startWildEncounter('pikachu', 12, terrain);
-      return;
-    }
+    if (this.isBattleActive) return;
+    const trainerId = resolveTrainerId(trainerSlug, this.engine.db);
     this.activeTrainerBadgeId = badgeId ?? null;
-    this.beginBattlePresentation(started.enemy, started.events ?? [], terrain);
+    this.encounterTracker.applyBattleImmunity(20, this.store.activeLead);
+    this.wasmLoading = true;
+    this.sound.unlock();
+    this.sound.playEncounterStart();
+    this.battleOverlay.classList.add('visible');
+    this.callbacks.onBattleStateChanged(true);
+
+    void this.getWasmEngine()
+      .then((wasm) => {
+        this.wasmLoading = false;
+        wasm.syncStateToWasm(this.store.state, this.engine.db);
+        if (trainerId !== null) {
+          wasm.startTrainerBattle(trainerId, terrain);
+          this.launchWasmStage(wasm, true);
+        } else {
+          const fallbackTrainer = this.engine.db.trainers?.[trainerSlug];
+          const first = fallbackTrainer?.party?.[0];
+          const spId = first ? resolveSpeciesId(this.engine.db, first.species) : 25;
+          wasm.setEnemyMon(0, spId, first?.level ?? 12, first?.moves ?? []);
+          wasm.startWildBattle(terrain);
+          this.launchWasmStage(wasm, false);
+        }
+      })
+      .catch(() => {
+        this.wasmLoading = false;
+        const started = this.store.beginTrainerBattle(trainerSlug, terrain);
+        if (!started) {
+          this.startWildEncounter('pikachu', 12, terrain);
+          return;
+        }
+        this.beginBattlePresentation(started.enemy, started.events ?? [], terrain);
+      });
   }
 
   private beginBattlePresentation(enemy: MonInstance, events: BattleVisualEvent[], terrain: string): void {
@@ -1018,6 +1203,9 @@ export class GameHud {
   }
 
   private endBattle(msg?: string): void {
+    this.wasmStage?.unmount();
+    this.wasmStage = null;
+    this.wasmIsTrainerBattle = false;
     this.battleRenderer.cancelAnimations();
     this.animations.clearAll();
     this.store.endBattle();

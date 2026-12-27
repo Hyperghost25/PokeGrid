@@ -114,11 +114,12 @@ const BAG_POCKETS: BagPocket[] = ['items', 'balls', 'key'];
 
 export function bagModalHtml(view: BagModalView): string {
   const activeEntry = view.entries.find((e) => e.slug === view.selectedSlug) ?? view.entries[0];
+  const pocketTitle = view.pocket === 'items' ? 'ITEMS POCKET' : view.pocket === 'balls' ? 'POKé BALLS' : 'KEY ITEMS';
   return `
         <div class="fr-bag-shell">
           <div class="fr-bag-topframe">
             <div class="fr-bag-header">
-              <span>ADVENTURE BAG</span>
+              <span>${pocketTitle}</span>
               <button class="fr-pill-btn-mini" id="fr-modal-close">CLOSE [B]</button>
             </div>
             <div class="fr-bag-columns">
@@ -137,6 +138,7 @@ export function bagModalHtml(view: BagModalView): string {
                     (item) => `
                   <button class="fr-bag-row ${item.slug === activeEntry?.slug ? 'selected' : ''} ${item.count <= 0 ? 'empty' : ''}" data-bag-slug="${item.slug}">
                     <span class="fr-bag-row-left">
+                      <span class="fr-bag-cursor">${item.slug === activeEntry?.slug ? '▶' : ''}</span>
                       <img src="${item.icon}" alt="" />
                       <span>${item.name}</span>
                     </span>
@@ -152,7 +154,7 @@ export function bagModalHtml(view: BagModalView): string {
             <div class="fr-bag-footer-icon">
               ${activeEntry ? `<img src="${activeEntry.icon}" alt="" />` : ''}
             </div>
-            <div class="fr-bag-footer-text">${activeEntry?.desc ?? 'Choose an item from your Adventure Bag.'}</div>
+            <div class="fr-bag-footer-text">${activeEntry?.desc ?? 'Choose an item from your Bag.'}</div>
             <div class="fr-bag-footer-actions">
               <button class="fr-cmd-btn primary" id="fr-bag-use-selected" ${view.canUseInContext || activeEntry?.kind === 'key' ? '' : 'disabled'}>${view.useLabel}</button>
             </div>

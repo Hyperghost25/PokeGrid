@@ -81,33 +81,58 @@ export class TallGrassEncounterCounter {
  * Supports encounter rate buffer, Cleanse Tag (2/3x), Stench (0.5x), Illuminate (2x),
  * and Repel level check against first non-fainted party Pokémon.
  */
+function minEncounterSteps(baseRate: number, lead?: MonInstance): number {
+  let minSteps = baseRate >= 80 ? 0 : baseRate < 10 ? 8 : 8 - Math.floor(baseRate / 10);
+  if (lead?.heldItem === 'cleanse_tag') {
+    minSteps += Math.floor(minSteps / 3);
+  }
+  if (lead?.ability === ABILITY.ABILITY_STENCH) {
+    minSteps *= 2;
+  } else if (lead?.ability === ABILITY.ABILITY_ILLUMINATE) {
+    minSteps = Math.floor(minSteps / 2);
+  }
+  return minSteps;
+}
+
 export class WildEncounterRateTracker {
   private stepsSinceLast = 0;
   private rateBuff = 0;
+  private immunitySteps = 0;
 
   public reset(): void {
     this.stepsSinceLast = 0;
     this.rateBuff = 0;
+    this.immunitySteps = 0;
+  }
+
+  /** Port of pokefirered RestartWildEncounterImmunitySteps(): full immunity after a battle. */
+  public applyBattleImmunity(baseRate = 20, lead?: MonInstance): void {
+    this.stepsSinceLast = 0;
+    this.rateBuff = 0;
+    this.immunitySteps = minEncounterSteps(baseRate, lead);
   }
 
   public shouldTrigger(
     baseRate: number,
     lead: MonInstance | undefined,
     repelActive: boolean,
-    rng: Rng
+    rng: Rng,
+    enteringGrass = false
   ): boolean {
-    let minSteps = baseRate >= 80 ? 0 : baseRate < 10 ? 8 : 8 - Math.floor(baseRate / 10);
+    if (this.immunitySteps > 0) {
+      this.immunitySteps -= 1;
+      return false;
+    }
+
+    let minSteps = minEncounterSteps(baseRate, lead);
     let cooldownEnc = 5;
 
     if (lead?.heldItem === 'cleanse_tag') {
-      minSteps += Math.floor(minSteps / 3);
       cooldownEnc -= Math.floor(cooldownEnc / 3);
     }
     if (lead?.ability === ABILITY.ABILITY_STENCH) {
-      minSteps *= 2;
       cooldownEnc = Math.max(1, Math.floor(cooldownEnc / 2));
     } else if (lead?.ability === ABILITY.ABILITY_ILLUMINATE) {
-      minSteps = Math.floor(minSteps / 2);
       cooldownEnc *= 2;
     }
 
@@ -116,6 +141,12 @@ export class WildEncounterRateTracker {
       if (Math.floor(rng.next() * 100) >= cooldownEnc) {
         return false;
       }
+    }
+
+    // Port of pokefirered DoGlobalWildEncounterDiceRoll(): 60% gate when stepping
+    // from a different metatile behavior (e.g. road -> tall grass).
+    if (enteringGrass && Math.floor(rng.next() * 100) >= 60) {
+      return false;
     }
 
     let rate = baseRate * 16 + Math.floor((this.rateBuff * 16) / 200);

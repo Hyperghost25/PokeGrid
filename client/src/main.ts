@@ -206,6 +206,11 @@ async function bootstrap(): Promise<void> {
   const gameHud = new GameHud(app, engine, {
     onToast: showToast,
     onBattleStateChanged: (inBattle) => {
+      if (inBattle) {
+        heldDirs.length = 0;
+        queuedDir = null;
+        autoPath = [];
+      }
       dpad.style.display = inBattle ? 'none' : 'grid';
       if (inBattle) actionBtn.classList.remove('visible');
     },
@@ -410,6 +415,8 @@ async function bootstrap(): Promise<void> {
       return;
     }
 
+    if (gameHud.isOverlayOpen()) return;
+
     if (e.code === 'KeyQ') {
       e.preventDefault();
       rotateWorldStep(-90);
@@ -487,7 +494,7 @@ async function bootstrap(): Promise<void> {
   });
 
   renderer.domElement.addEventListener('click', (e) => {
-    if (admin.enabled) return;
+    if (admin.enabled || gameHud.isOverlayOpen()) return;
     const tile = pickTileFromPointer(e.clientX, e.clientY);
     if (!tile) return;
     const path = findWalkablePath(player.row, player.col, tile[0], tile[1], world);
@@ -702,6 +709,7 @@ async function bootstrap(): Promise<void> {
     zonePill.textContent = zoneLabel;
     coordsLine.textContent = `Grid (${player.row}, ${player.col}) · Facing ${player.facing.toUpperCase()}`;
     gameHud.updateZoneBanner(zoneLabel, player.row, player.col, player.facing);
+    gameHud.setOverworldMusic(sem);
 
     const inGrass = sem === SEM_TALL_GRASS;
     encounterBanner.classList.toggle('visible', inGrass);
