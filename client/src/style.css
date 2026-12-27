@@ -2546,8 +2546,10 @@ canvas {
 }
 
 .pg-arch-tab img {
-  height: 44px;
-  width: auto;
+  width: 54px;
+  height: 54px;
+  object-fit: cover;
+  object-position: center 16%;
   image-rendering: pixelated;
 }
 
