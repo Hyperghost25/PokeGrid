@@ -122,6 +122,13 @@ export class OnboardingScreen {
   private refreshVisualPreviews(): void {
     const cardImg = this.root.querySelector<HTMLImageElement>('#pg-baked-card-img');
     if (cardImg) cardImg.src = this.baked.cardDataUrl;
+    this.root.querySelectorAll<HTMLButtonElement>('.pg-arch-tab[data-arch]').forEach((btn) => {
+      const arch = btn.dataset.arch as TrainerArchetype | undefined;
+      const img = btn.querySelector<HTMLImageElement>('img');
+      if (arch && img) {
+        img.src = this.baker.bakeCharacterAssets({ ...this.draft, archetype: arch }).cardDataUrl;
+      }
+    });
     this.paintWalkCanvas();
   }
 
@@ -273,10 +280,7 @@ export class OnboardingScreen {
                 ${(Object.keys(ARCHETYPE_PRESETS) as TrainerArchetype[])
                   .map((key) => {
                     const p = ARCHETYPE_PRESETS[key];
-                    const thumbUrl =
-                      this.draft.gender === 'girl'
-                        ? `/assets/ui/v2/layers/card_base_girl_${key}.png`
-                        : p.cardUrl;
+                    const thumbUrl = this.baker.bakeCharacterAssets({ ...this.draft, archetype: key }).cardDataUrl;
                     return `
                       <button
                         type="button"

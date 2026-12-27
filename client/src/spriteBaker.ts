@@ -463,10 +463,13 @@ export class SpriteBaker {
       if (g.id === 'none') return;
       this.registerLayerImg(`card_hat_${g.id}`, `/assets/ui/v2/layers/card_hat_${g.id}.png`);
     });
-    for (const arch of ['ace', 'trailblazer', 'ranger'] as const) {
+    for (const arch of ['ace', 'trailblazer', 'ranger', 'skater', 'scholar', 'camper'] as const) {
       this.registerLayerImg(`walk_base_${arch}`, `/assets/ui/v2/layers/walk_base_${arch}.png`);
       this.registerLayerImg(`walk_base_girl_${arch}`, `/assets/ui/v2/layers/walk_base_girl_${arch}.png`);
     }
+    HAIR_OPTIONS.forEach((h) => {
+      this.registerLayerImg(`walk_hair_${h.id}`, `/assets/ui/v2/layers/walk_hair_${h.id}.png`);
+    });
     for (const hid of [
       'cap',
       'beanie',
@@ -559,7 +562,7 @@ export class SpriteBaker {
       this.getReadyImg(`walk_base_${profile.archetype}`) ??
       this.getReadyImg(fallbackWalkKey) ??
       this.getReadyImg('walk_base_ace');
-    const walkHair = modularOverrides?.walkHair;
+    const walkHair = modularOverrides?.walkHair ?? this.getReadyImg(`walk_hair_${profile.hairId}`);
     const walkHat =
       profile.headgearId === 'none'
         ? undefined
