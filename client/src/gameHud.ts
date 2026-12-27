@@ -375,13 +375,16 @@ export class GameHud {
     void Promise.all([this.getWasmEngine(), transitionDone])
       .then(([wasm]) => {
         this.wasmLoading = false;
+        this.closeModal();
+        this.closeDialogue();
+        this.sound.wasmAudio.pauseForBattle();
         this.battleOverlay.classList.add('visible');
         this.battleOverlay.innerHTML = '';
 
-        // Sync full-HP Link Battle parties into the authentic FireRed WASM engine
-        const linkState = structuredClone(this.store.state);
-        linkState.party = structuredClone(session.myParty);
-        wasm.syncStateToWasm(linkState, this.engine.db);
+        // Snapshot overworld party so Link Battle starts at full HP/PP without mutating PVE state
+        const savedOverworldParty = structuredClone(this.store.state.party);
+        this.store.state.party = structuredClone(session.myParty);
+        wasm.syncStateToWasm(this.store.state, this.engine.db);
         wasm.syncPeerPartyToWasm(session.peerParty, this.engine.db);
         wasm.startPvpBattle(session.seed, 'building');
 
@@ -418,20 +421,16 @@ export class GameHud {
 
         this.wasmStage = new WasmBattleStage(this.battleOverlay, wasm, this.engine.db, this.sound, {
           onNeedBag: () => {
-            this.callbacks.onToast('Items are disabled in Link Cable PVP!', 1800);
-            this.wasmStage?.submitBagItem(0, 0);
+            wasm.syncWasmToState(this.store.state, this.engine.db, BattleOutcome.NONE);
+            this.openBag(true);
           },
           onNeedSwitch: () => {
-            wasm.syncWasmToState(linkState, this.engine.db, BattleOutcome.NONE);
-            this.forcedBattleSwitch = wasm.isForcedSwitch();
-            this.partyContext = 'battle-switch';
-            this.partyReturnToBag = false;
-            this.openModal('party');
+            wasm.syncWasmToState(this.store.state, this.engine.db, BattleOutcome.NONE);
+            this.openPartyScreen('battle-switch', { forced: wasm.isForcedSwitch() });
           },
           onNeedEnemyAction: () => {
             enemyWaitingNow = true;
             if (!linkClient) {
-              // AI Link Spar picks a usable move/switch inside the authentic FireRed engine
               const pick = Math.floor(Math.random() * 4);
               feedEnemyAction(0, pick);
               return;
@@ -441,12 +440,12 @@ export class GameHud {
               queuedPeerAction = null;
               feedEnemyAction(act.kind, act.idx);
             } else {
-              // Default fallback move if peer hasn't sent yet; peer actions override when received
               this.callbacks.onToast(`Waiting for ${session.peer.name}...`, 1500);
             }
           },
           onBattleFinished: (outcome) => {
             linkClient?.leave();
+            this.store.state.party = savedOverworldParty;
             this.wasmStage?.unmount();
             this.wasmStage = null;
             this.sound.wasmAudio.resumeAfterBattle();
