@@ -485,22 +485,40 @@ canvas {
 .fr-party-card.v2 {
   position: relative;
   height: 68px;
-  background-repeat: no-repeat;
-  background-size: 100% 100%;
-  image-rendering: pixelated;
+  background: linear-gradient(180deg, #3288af 0%, #246c8e 100%);
+  border: 3px solid #1e293b;
+  box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.28), inset 0 -2px 0 rgba(15, 23, 42, 0.35);
+  border-radius: 10px;
   display: flex;
   align-items: center;
-  padding: 6px 18px 6px 14px;
-  gap: 14px;
+  padding: 6px 14px 6px 10px;
+  gap: 12px;
   cursor: pointer;
+  transition: transform 0.12s ease, filter 0.12s ease;
+}
+
+.fr-party-card.v2[style*="ui_party_slot_lead"] {
+  background: linear-gradient(180deg, #ea8c38 0%, #c8641e 100%) !important;
+  background-image: none !important;
+}
+
+.fr-party-card.v2[style*="ui_party_slot_normal"] {
+  background: linear-gradient(180deg, #3288af 0%, #246c8e 100%) !important;
+  background-image: none !important;
+}
+
+.fr-party-card.v2[style*="ui_party_slot_fainted"] {
+  background: linear-gradient(180deg, #993333 0%, #6e2020 100%) !important;
+  background-image: none !important;
 }
 
 .fr-party-card.v2:hover {
-  filter: brightness(1.04);
+  filter: brightness(1.06);
+  transform: translateY(-1px);
 }
 
 .fr-party-card.v2.lead {
-  filter: drop-shadow(0 0 6px rgba(240, 128, 48, 0.55));
+  box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.35), 0 0 0 2px #facc15;
 }
 
 .fr-party-card.lead .fr-party-icon-window {
@@ -515,10 +533,14 @@ canvas {
 .fr-party-icon-window {
   display: block;
   position: relative;
-  width: 38px;
-  height: 38px;
+  width: 42px;
+  height: 42px;
   overflow: hidden;
-  flex: 0 0 38px;
+  flex: 0 0 42px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 50% 50%, rgba(255, 255, 255, 0.28) 0%, rgba(15, 23, 42, 0.28) 100%);
+  border: 2px solid rgba(255, 255, 255, 0.38);
+  padding: 2px;
 }
 
 .fr-party-mon-icon {
@@ -2568,11 +2590,12 @@ canvas {
   background: #f1f5f9;
   border: 2px solid #94a3b8;
   border-radius: 4px;
-  padding: 3px 7px;
+  padding: 3px 6px;
   font-family: inherit;
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 800;
   color: #334155;
+  white-space: nowrap;
 }
 
 .pg-shape-chip.active {
@@ -2586,6 +2609,7 @@ canvas {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  padding: 3px 0;
 }
 
 .pg-ramp-label {
@@ -2598,21 +2622,21 @@ canvas {
 .pg-ramp-dots {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 7px;
 }
 
 .pg-ramp-dot {
   cursor: pointer;
-  width: 24px;
-  height: 24px;
+  width: 23px;
+  height: 23px;
   border-radius: 5px;
   border: 2px solid #231f20;
   transition: transform 0.1s ease;
 }
 
 .pg-ramp-dot.active {
-  transform: scale(1.14);
-  box-shadow: 0 0 0 2px #facc15, 0 0 0 4px #231f20;
+  transform: scale(1.06);
+  box-shadow: 0 0 0 2px #facc15, 0 0 0 3px #231f20;
 }
 
 /* Step 3: Starter Bench Pods */
