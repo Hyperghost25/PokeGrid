@@ -17,6 +17,7 @@ import {
   GBA_LCD_HEIGHT,
   GBA_LCD_WIDTH,
   HostInputMode,
+  MON_DATA,
 } from '../wasm/fireredWasmClient.ts';
 
 export interface WasmBattleStageCallbacks {
@@ -29,11 +30,17 @@ export interface WasmBattleStageCallbacks {
 export class WasmBattleStage {
   private readonly root: HTMLElement;
   private readonly wasm: FireRedWasmEngine;
+  private readonly db: FireRedDatabase;
   private readonly sound: BattleSoundEngine;
   private readonly callbacks: WasmBattleStageCallbacks;
 
   private canvas: HTMLCanvasElement | null = null;
   private ctx: CanvasRenderingContext2D | null = null;
+  private textCanvas: HTMLCanvasElement | null = null;
+  private textCtx: CanvasRenderingContext2D | null = null;
+  private lowerTouchEl: HTMLElement | null = null;
+  private lastHudMode: number = -1;
+  private activeSlot = 0;
   private offscreenCanvas: HTMLCanvasElement | null = null;
   private offscreenCtx: CanvasRenderingContext2D | null = null;
   private imageData: ImageData | null = null;
@@ -55,12 +62,13 @@ export class WasmBattleStage {
   constructor(
     root: HTMLElement,
     wasm: FireRedWasmEngine,
-    _db: FireRedDatabase,
+    db: FireRedDatabase,
     sound: BattleSoundEngine,
     callbacks: WasmBattleStageCallbacks
   ) {
     this.root = root;
     this.wasm = wasm;
+    this.db = db;
     this.sound = sound;
     this.callbacks = callbacks;
   }
@@ -92,38 +100,30 @@ export class WasmBattleStage {
           height: 100dvh;
           display: flex;
           flex-direction: column;
-          align-items: center;
-          justify-content: center;
-          background: #0f172a;
+          background: #000;
           overflow: hidden;
           user-select: none;
           -webkit-user-select: none;
           animation: fr-stage-enter 0.38s ease-out;
           z-index: 60;
-          padding: max(8px, env(safe-area-inset-top, 8px)) 8px max(8px, env(safe-area-inset-bottom, 8px));
-          gap: 10px;
         }
         .fr-ds-arena-bay {
           position: relative;
           width: 100%;
-          flex: 1 1 auto;
+          flex: 1 1 56%;
           min-height: 0;
           display: flex;
           align-items: center;
           justify-content: center;
           background: #000;
-          border-radius: 12px;
-          border: 3px solid #334155;
-          box-shadow: 0 18px 50px rgba(0, 0, 0, 0.72);
           overflow: hidden;
-          max-width: min(100%, 960px);
         }
         .fr-ds-arena-canvas {
           width: 100%;
           height: 100%;
           max-width: 100%;
           max-height: 100%;
-          aspect-ratio: 3 / 2;
+          aspect-ratio: 240 / 112;
           object-fit: contain;
           display: block;
           image-rendering: pixelated;
@@ -133,15 +133,15 @@ export class WasmBattleStage {
         }
         .fr-ds-top-pills {
           position: absolute;
-          top: 8px;
-          right: 8px;
+          top: max(8px, env(safe-area-inset-top, 8px));
+          right: 10px;
           display: flex;
           gap: 6px;
           z-index: 6;
-          opacity: 0.9;
+          opacity: 0.88;
         }
         .fr-ds-mini-pill {
-          background: rgba(15, 23, 42, 0.82);
+          background: rgba(15, 23, 42, 0.78);
           color: #f8fafc;
           border: 1px solid rgba(255, 255, 255, 0.25);
           border-radius: 999px;
@@ -152,47 +152,87 @@ export class WasmBattleStage {
           cursor: pointer;
           backdrop-filter: blur(4px);
         }
-        .fr-ds-touch-controls {
+        .fr-ds-lower-bay {
+          position: relative;
           width: 100%;
-          max-width: min(100%, 960px);
-          flex: 0 0 auto;
+          flex: 0 0 44%;
+          min-height: 180px;
+          background: #1c2d3d;
+          border-top: 4px solid #d4a644;
           display: flex;
-          justify-content: space-between;
           align-items: center;
-          padding: 8px 14px;
-          background: #1e293b;
-          border: 2px solid #334155;
-          border-radius: 14px;
-          z-index: 7;
+          justify-content: center;
+          padding: 10px 12px max(10px, env(safe-area-inset-bottom, 10px));
+          box-sizing: border-box;
         }
-        .fr-ds-dpad, .fr-ds-ab { pointer-events: auto; display: grid; gap: 6px; }
-        .fr-ds-dpad { grid-template-columns: 44px 44px 44px; grid-template-rows: 40px 40px 40px; }
-        .fr-ds-ab { grid-template-columns: 56px 56px; gap: 12px; align-items: center; }
-        .fr-ds-kb-hint {
-          color: #94a3b8;
-          font: 600 11px/1.3 ui-monospace, monospace;
-          text-align: center;
-          display: none;
-        }
-        .fr-ds-padbtn {
-          background: rgba(248,248,248,0.12);
-          color: #fff;
-          border: 2px solid rgba(255,255,255,0.3);
-          border-radius: 10px;
-          font: 700 14px/1 ui-monospace, monospace;
-          min-height: 40px;
-          touch-action: manipulation;
+        .fr-ds-text-canvas {
+          width: 100%;
+          height: 100%;
+          max-width: 820px;
+          aspect-ratio: 240 / 48;
+          object-fit: contain;
+          display: block;
+          image-rendering: pixelated;
+          image-rendering: crisp-edges;
           cursor: pointer;
         }
-        .fr-ds-padbtn:active { background: rgba(248,248,248,0.32); }
-        .fr-ds-padbtn.a { border-radius: 999px; min-height: 54px; background: rgba(216,72,56,0.38); border-color: rgba(248,113,113,0.65); }
-        .fr-ds-padbtn.b { border-radius: 999px; min-height: 54px; background: rgba(72,104,216,0.38); border-color: rgba(147,197,253,0.65); }
-        @media (min-width: 900px) {
-          .fr-ds-touch-controls { padding: 6px 18px; }
-          .fr-ds-dpad { grid-template-columns: 36px 36px 36px; grid-template-rows: 32px 32px 32px; }
-          .fr-ds-padbtn { min-height: 32px; font-size: 12px; }
-          .fr-ds-padbtn.a, .fr-ds-padbtn.b { min-height: 44px; }
-          .fr-ds-kb-hint { display: block; }
+        .fr-ds-touch-panel {
+          width: 100%;
+          max-width: 720px;
+          height: 100%;
+          display: flex;
+          flex-direction: column;
+          justify-content: center;
+          gap: 8px;
+        }
+        .fr-ds-prompt {
+          color: #f8fafc;
+          font: 800 14px/1.3 'FireRedPixel', ui-monospace, monospace;
+          text-shadow: 1px 1px 0 #0f172a;
+          text-align: center;
+        }
+        .fr-ds-cmd-grid {
+          display: grid;
+          grid-template-columns: repeat(2, 1fr);
+          gap: 10px;
+          flex: 1;
+          max-height: 180px;
+        }
+        .fr-ds-cmd-btn {
+          border-radius: 10px;
+          border: 3px solid #231f20;
+          background: #f8fafc;
+          color: #1e293b;
+          font: 900 16px/1.1 'FireRedPixel', ui-monospace, monospace;
+          cursor: pointer;
+          touch-action: manipulation;
+          box-shadow: inset 0 -3px 0 rgba(0, 0, 0, 0.14);
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          justify-content: center;
+          gap: 4px;
+          padding: 8px;
+        }
+        .fr-ds-cmd-btn:active:not(:disabled) { transform: translateY(1px); }
+        .fr-ds-cmd-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+        .fr-ds-cmd-btn.fight { background: #fee2e2; border-color: #991b1b; color: #7f1d1d; }
+        .fr-ds-cmd-btn.bag { background: #fef3c7; border-color: #92400e; color: #78350f; }
+        .fr-ds-cmd-btn.party { background: #dcfce7; border-color: #166534; color: #14532d; }
+        .fr-ds-cmd-btn.run { background: #dbeafe; border-color: #1e40af; color: #1e3a8a; }
+        .fr-ds-move-meta {
+          font: 700 11px/1 ui-monospace, monospace;
+          color: #475569;
+        }
+        .fr-ds-back-btn {
+          align-self: flex-end;
+          padding: 6px 14px;
+          border-radius: 8px;
+          border: 2px solid #231f20;
+          background: #e2e8f0;
+          color: #0f172a;
+          font: 800 12px/1 ui-monospace, monospace;
+          cursor: pointer;
         }
       </style>
       <div class="fr-ds-battle">
@@ -201,25 +241,22 @@ export class WasmBattleStage {
             <button id="fr-wasm-mute" type="button" class="fr-ds-mini-pill">${this.sound.muted ? '🔇 Muted' : '🔊 Sound'}</button>
             <button id="fr-wasm-ff" type="button" class="fr-ds-mini-pill">1x Speed</button>
           </div>
-          <canvas id="fr-wasm-canvas" class="fr-ds-arena-canvas" width="${GBA_LCD_WIDTH}" height="${GBA_LCD_HEIGHT}"></canvas>
+          <canvas id="fr-wasm-canvas" class="fr-ds-arena-canvas" width="${GBA_LCD_WIDTH}" height="112"></canvas>
         </div>
-        <div class="fr-ds-touch-controls" aria-hidden="false">
-          <div class="fr-ds-dpad">
-            <span></span><button type="button" class="fr-ds-padbtn" data-key="UP">▲</button><span></span>
-            <button type="button" class="fr-ds-padbtn" data-key="LEFT">◀</button><button type="button" class="fr-ds-padbtn" data-key="DOWN">▼</button><button type="button" class="fr-ds-padbtn" data-key="RIGHT">▶</button>
-            <span></span><span></span><span></span>
-          </div>
-          <div class="fr-ds-kb-hint">ARROWS / WASD · Z / ENTER = A · X / ESC = B</div>
-          <div class="fr-ds-ab">
-            <button type="button" class="fr-ds-padbtn b" data-key="B">B</button>
-            <button type="button" class="fr-ds-padbtn a" data-key="A">A</button>
-          </div>
+        <div class="fr-ds-lower-bay" id="fr-ds-lower-bay">
+          <canvas id="fr-wasm-text-canvas" class="fr-ds-text-canvas" width="${GBA_LCD_WIDTH}" height="48"></canvas>
+          <div id="fr-ds-touch-panel" class="fr-ds-touch-panel" style="display:none;"></div>
         </div>
       </div>
     `;
 
     this.canvas = this.root.querySelector('#fr-wasm-canvas');
     this.ctx = this.canvas?.getContext('2d') ?? null;
+    this.textCanvas = this.root.querySelector('#fr-wasm-text-canvas');
+    this.textCtx = this.textCanvas?.getContext('2d') ?? null;
+    this.lowerTouchEl = this.root.querySelector('#fr-ds-touch-panel');
+    this.lastHudMode = -1;
+    this.activeSlot = 0;
 
 
     this.offscreenCanvas = document.createElement('canvas');
@@ -255,29 +292,11 @@ export class WasmBattleStage {
       }
     });
 
-    const keyMap: Record<string, number> = {
-      UP: GBA_KEY.UP, DOWN: GBA_KEY.DOWN, LEFT: GBA_KEY.LEFT, RIGHT: GBA_KEY.RIGHT,
-      A: GBA_KEY.A, B: GBA_KEY.B,
-    };
-    this.root.querySelectorAll<HTMLButtonElement>('[data-key]').forEach((btn) => {
-      const bit = keyMap[btn.dataset.key ?? ''];
-      if (!bit) return;
-      const press = (e: Event) => {
-        e.preventDefault();
-        this.sound.unlock();
-        if (this.pausedForModal) return;
-        if (!(this.heldKeys & bit)) {
-          this.queuedNewKeys |= bit;
-        }
-        this.heldKeys |= bit;
-      };
-      const release = () => {
-        this.heldKeys &= ~bit;
-      };
-      btn.addEventListener('pointerdown', press);
-      btn.addEventListener('pointerup', release);
-      btn.addEventListener('pointerleave', release);
-      btn.addEventListener('pointercancel', release);
+    this.textCanvas?.addEventListener('click', () => {
+      this.sound.unlock();
+      if (!this.pausedForModal) {
+        this.queuedNewKeys |= GBA_KEY.A;
+      }
     });
 
     this.onKeyDownBound = (e: KeyboardEvent) => {
@@ -320,6 +339,7 @@ export class WasmBattleStage {
   }
 
   public submitSwitch(partyIdx: number): void {
+    this.activeSlot = partyIdx;
     this.wasm.submitInput(HostInputMode.SWITCH, partyIdx, 0);
     this.pausedForModal = false;
     this.syncLowerHud(true);
@@ -409,16 +429,87 @@ export class WasmBattleStage {
   }
 
   private blitArena(): void {
-    if (!this.ctx || !this.offscreenCtx || !this.offscreenCanvas || !this.imageData) return;
+    if (!this.offscreenCtx || !this.offscreenCanvas || !this.imageData) return;
     this.imageData.data.set(this.wasm.getFrameRgba());
     this.offscreenCtx.putImageData(this.imageData, 0, 0);
-    // Full original FireRed GBA frame (240x160): top battle scene + bottom original textbox/menus.
-    this.ctx.drawImage(this.offscreenCanvas, 0, 0, GBA_LCD_WIDTH, GBA_LCD_HEIGHT, 0, 0, GBA_LCD_WIDTH, GBA_LCD_HEIGHT);
+    // Upper half: 240x112 FireRed battle arena
+    this.ctx?.drawImage(this.offscreenCanvas, 0, 0, GBA_LCD_WIDTH, 112, 0, 0, GBA_LCD_WIDTH, 112);
+    // Lower half dialogue strip: 240x48 FireRed textbox
+    this.textCtx?.drawImage(this.offscreenCanvas, 0, 112, GBA_LCD_WIDTH, 48, 0, 0, GBA_LCD_WIDTH, 48);
   }
 
-  private syncLowerHud(_force: boolean): void {
-    // Original mode: the FireRed engine renders its own textbox/menu inside the WASM frame.
-    // No custom HTML HUD overlay.
+  private syncLowerHud(force: boolean): void {
+    if (!this.lowerTouchEl || !this.textCanvas) return;
+    const mode = this.wasm.getInputState();
+    if (!force && mode === this.lastHudMode) return;
+    this.lastHudMode = mode;
+
+    if (mode === HostInputMode.ACTION) {
+      this.textCanvas.style.display = 'none';
+      this.lowerTouchEl.style.display = 'flex';
+      const prompt = this.wasm.getDisplayedText() || 'What will your POKéMON do?';
+      this.lowerTouchEl.innerHTML = `
+        <div class="fr-ds-prompt">${prompt}</div>
+        <div class="fr-ds-cmd-grid">
+          <button type="button" class="fr-ds-cmd-btn fight" data-action="0">FIGHT</button>
+          <button type="button" class="fr-ds-cmd-btn bag" data-action="1">BAG</button>
+          <button type="button" class="fr-ds-cmd-btn party" data-action="2">POKéMON</button>
+          <button type="button" class="fr-ds-cmd-btn run" data-action="3">RUN</button>
+        </div>
+      `;
+      this.lowerTouchEl.querySelectorAll<HTMLButtonElement>('[data-action]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.sound.unlock();
+          this.sound.playSfx('ui_confirm');
+          this.wasm.submitInput(HostInputMode.ACTION, Number(btn.dataset.action), 0);
+          this.syncLowerHud(true);
+        });
+      });
+      return;
+    }
+
+    if (mode === HostInputMode.MOVE) {
+      this.textCanvas.style.display = 'none';
+      this.lowerTouchEl.style.display = 'flex';
+      const moveBtns: string[] = [];
+      for (let i = 0; i < 4; i++) {
+        const moveId = this.wasm.getPlayerMonStat(this.activeSlot, MON_DATA.MOVE1 + i);
+        const pp = this.wasm.getPlayerMonStat(this.activeSlot, MON_DATA.PP1 + i);
+        const mv = moveId > 0 ? this.db.moves[String(moveId)] : undefined;
+        if (!mv) {
+          moveBtns.push(`<button type="button" class="fr-ds-cmd-btn" disabled>—</button>`);
+        } else {
+          const typeLbl = (this.db.types[mv.type] ?? 'NORMAL').toUpperCase();
+          moveBtns.push(`
+            <button type="button" class="fr-ds-cmd-btn" data-move="${i}" ${pp <= 0 ? 'disabled' : ''}>
+              <span>${mv.name}</span>
+              <span class="fr-ds-move-meta">${typeLbl} · PP ${pp}/${mv.pp}</span>
+            </button>
+          `);
+        }
+      }
+      this.lowerTouchEl.innerHTML = `
+        <div class="fr-ds-cmd-grid">${moveBtns.join('')}</div>
+        <button type="button" class="fr-ds-back-btn" id="fr-ds-move-back">BACK</button>
+      `;
+      this.lowerTouchEl.querySelectorAll<HTMLButtonElement>('[data-move]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.sound.unlock();
+          this.sound.playSfx('ui_confirm');
+          this.wasm.submitInput(HostInputMode.MOVE, Number(btn.dataset.move), 1);
+          this.syncLowerHud(true);
+        });
+      });
+      this.lowerTouchEl.querySelector('#fr-ds-move-back')?.addEventListener('click', () => {
+        this.sound.unlock();
+        this.sound.playSfx('ui_cancel');
+        this.queuedNewKeys |= GBA_KEY.B;
+      });
+      return;
+    }
+
+    this.lowerTouchEl.style.display = 'none';
+    this.textCanvas.style.display = 'block';
   }
 
   private flushSounds(): void {
