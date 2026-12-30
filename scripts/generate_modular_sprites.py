@@ -267,18 +267,20 @@ def generate_misc(base: Image.Image) -> None:
                 elif item == "glasses":
                     gy = hy0 + 9
                     if row == 0:
-                        for x in (cx - 3, cx - 2, cx + 2, cx + 3):
+                        # Crisp rimmed glasses: bright lens centers + dark bridge/arms
+                        for x in (cx - 4, cx - 1, cx, cx + 1, cx + 4):
                             px[ox + x, oy + gy] = DARK
-                            px[ox + x, oy + gy + 1] = HI
-                        px[ox + cx - 1, oy + gy] = DARK
-                        px[ox + cx, oy + gy] = DARK
-                        px[ox + cx + 1, oy + gy] = DARK
+                        for x in (cx - 3, cx - 2, cx + 2, cx + 3):
+                            px[ox + x, oy + gy] = HI
+                            px[ox + x, oy + gy + 1] = SHAD
                     elif row == 2:
-                        px[ox + hx0 + 1, oy + gy] = DARK
-                        px[ox + hx0 + 2, oy + gy] = HI
+                        px[ox + hx0 + 1, oy + gy] = HI
+                        px[ox + hx0 + 2, oy + gy] = DARK
+                        px[ox + hx0 + 3, oy + gy] = DARK
                     elif row == 3:
-                        px[ox + hx1 - 1, oy + gy] = DARK
-                        px[ox + hx1 - 2, oy + gy] = HI
+                        px[ox + hx1 - 1, oy + gy] = HI
+                        px[ox + hx1 - 2, oy + gy] = DARK
+                        px[ox + hx1 - 3, oy + gy] = DARK
 
                 elif item == "backpack":
                     if row == 1:
