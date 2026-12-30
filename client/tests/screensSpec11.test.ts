@@ -479,3 +479,10 @@ test('auth_ok exposes playerEventCode at top level for Help screen while keeping
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('arrow keys and on-screen dpad are gated behind ?debug=1 mode', () => {
+  const mainSrc = fs.readFileSync(path.join(ROOT, 'client/src/main.ts'), 'utf8');
+  assert.ok(mainSrc.includes("const isDebugMode = new URLSearchParams(window.location.search).get('debug') === '1'"));
+  assert.ok(mainSrc.includes('if (isDebugMode) {\n    app.appendChild(dpad);'));
+  assert.ok(mainSrc.includes("if (!isDebugMode || movementMode === 'gps') return;"));
+});

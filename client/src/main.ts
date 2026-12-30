@@ -223,6 +223,8 @@ async function bootstrap(): Promise<void> {
   actionBtn.className = 'action-btn';
   app.appendChild(actionBtn);
 
+  const isDebugMode = new URLSearchParams(window.location.search).get('debug') === '1';
+
   const dpad = document.createElement('div');
   dpad.className = 'dpad';
   dpad.innerHTML = `
@@ -236,7 +238,11 @@ async function bootstrap(): Promise<void> {
     <button type="button" data-dir="down" aria-label="Walk South">▼</button>
     <div class="empty"></div>
   `;
-  app.appendChild(dpad);
+  if (isDebugMode) {
+    app.appendChild(dpad);
+  } else {
+    dpad.style.display = 'none';
+  }
 
   const badgesBadge = document.getElementById('pg-badges-badge')!;
   const cutoffBadge = document.getElementById('pg-cutoff-badge')!;
@@ -642,7 +648,7 @@ async function bootstrap(): Promise<void> {
         autoPath = [];
         encounterBanner.classList.remove('visible', 'alert');
       }
-      dpad.style.display = inBattle ? 'none' : movementMode === 'gps' ? 'none' : 'grid';
+      dpad.style.display = !isDebugMode || inBattle || movementMode === 'gps' ? 'none' : 'grid';
       if (inBattle) actionBtn.classList.remove('visible');
       updateZeroBallsBanner();
       updateOutdoorHud();
@@ -767,7 +773,7 @@ async function bootstrap(): Promise<void> {
   let autoPath: Direction[] = [];
 
   const pushDir = (dir: Direction) => {
-    if (movementMode === 'gps') return;
+    if (!isDebugMode || movementMode === 'gps') return;
     autoPath = [];
     queuedDir = dir;
     if (!heldDirs.includes(dir)) heldDirs.push(dir);
