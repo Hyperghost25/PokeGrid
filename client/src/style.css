@@ -2728,6 +2728,135 @@ canvas {
   box-shadow: 0 0 0 2px #facc15, 0 0 0 3px #231f20;
 }
 
+@media (max-width: 680px) {
+  .pg-lab-overlay {
+    padding: 0;
+  }
+
+  .pg-lab-frame {
+    width: 100%;
+    height: 100dvh;
+    max-height: 100dvh;
+    border-radius: 0;
+    border-left: 0;
+    border-right: 0;
+  }
+
+  .pg-lab-topbar {
+    padding: 8px 10px;
+  }
+
+  .pg-lab-body {
+    padding: 10px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .pg-locker-preview-pane {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    align-items: stretch;
+  }
+
+  .pg-card-hero-stage {
+    height: 104px;
+  }
+
+  .pg-card-pad {
+    width: 92px;
+  }
+
+  #pg-baked-card-img {
+    height: 92px;
+  }
+
+  .pg-walk-sync-dock {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    padding: 6px;
+  }
+
+  .pg-walk-sync-row canvas {
+    width: 56px;
+    height: 56px;
+  }
+
+  .pg-locker-name-bar {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 10px;
+  }
+
+  .pg-locker-name-bar input {
+    min-width: 140px;
+    min-height: 44px;
+    font-size: 14px;
+  }
+
+  .pg-dir-btn {
+    min-width: 44px;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .pg-gender-btn {
+    min-height: 44px;
+    padding: 8px 14px;
+    font-size: 12px;
+  }
+
+  .pg-shape-group {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  .pg-chip-row {
+    gap: 6px;
+  }
+
+  .pg-shape-chip {
+    min-height: 44px;
+    padding: 8px 12px;
+    font-size: 11px;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .pg-ramp-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    padding: 5px 0;
+  }
+
+  .pg-ramp-dots {
+    gap: 8px;
+  }
+
+  .pg-ramp-dot {
+    width: 38px;
+    height: 38px;
+  }
+
+  .pg-lab-dialog-foot.bottom-bar {
+    position: sticky;
+    bottom: 0;
+    background: #f8fafc;
+    padding: 10px 0 6px;
+    z-index: 6;
+  }
+
+  .pg-game-btn {
+    min-height: 44px;
+    padding: 10px 14px;
+    font-size: 12px;
+  }
+}
+
 /* Step 3: Starter Bench Pods */
 .pg-lab-banner-sub {
   text-align: center;
