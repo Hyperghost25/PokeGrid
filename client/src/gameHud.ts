@@ -12,7 +12,7 @@ import {
 } from './core/encounters';
 import { getExpForLevel, getExpProgressPct, getAuthenticTypeEffectiveness } from './core/stats';
 import { FireRedEngine, type MonInstance } from './engine/fireredEngine';
-import type { BakedCharacterOutput } from './spriteBaker';
+import type { BakedCharacterOutput, SpriteBaker } from './spriteBaker';
 import {
   createDefaultProfile,
   type StarterSlug,
@@ -241,6 +241,12 @@ export class GameHud {
   private set battleMessage(msg: string) { this.store.setBattleMessage(msg); }
 
   private bakedCardDataUrl: string | null = null;
+  private bakedBackDataUrl: string | null = null;
+  private spriteBaker: SpriteBaker | null = null;
+
+  public setSpriteBaker(baker: SpriteBaker): void {
+    this.spriteBaker = baker;
+  }
 
   private activeModal: ActiveModal = null;
   private partyContext: PartyContext = 'overworld';
@@ -1039,6 +1045,17 @@ export class GameHud {
     this.callbacks.onBattleStateChanged(true);
     this.battleOverlay.classList.add('visible');
 
+    const playerBackUrl =
+      this.bakedBackDataUrl ?? this.spriteBaker?.bakeCharacterAssets(this.trainerProfile).backDataUrl;
+    const oppProfile =
+      msg.oppProfile && typeof msg.oppProfile === 'object'
+        ? ({ ...createDefaultProfile(), ...(msg.oppProfile as Partial<TrainerProfile>) } as TrainerProfile)
+        : null;
+    const enemyFrontUrl =
+      oppProfile && this.spriteBaker
+        ? this.spriteBaker.bakeCharacterAssets(oppProfile).frontDataUrl
+        : undefined;
+
     this.battleRenderer.mountStage(
       oppActive,
       myActive,
@@ -1047,7 +1064,11 @@ export class GameHud {
       this.trainerProfile.gender,
       msg.resumed
         ? `Resumed match vs ${this.pvpBattle.opponentName}!`
-        : `${this.pvpBattle.opponentName} sent out ${oppActive.name}!`
+        : `${this.pvpBattle.opponentName} sent out ${oppActive.name}!`,
+      {
+        playerBackUrl,
+        enemyFrontUrl,
+      }
     );
     this.battleRenderer.syncMonReadout('player', myActive);
     this.battleRenderer.syncMonReadout('enemy', oppActive);
@@ -1606,6 +1627,7 @@ export class GameHud {
     this.store.setTrainerProfile(profile);
     if (baked) {
       this.bakedCardDataUrl = baked.cardDataUrl;
+      this.bakedBackDataUrl = baked.backDataUrl;
     }
     if (updateStarter && this.party.length > 0) {
       this.store.syncStarter(profile.starterSpecies as StarterSlug);

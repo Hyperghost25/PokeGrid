@@ -14,6 +14,8 @@ export interface BakedCharacterOutput {
   bakedCardCanvas: HTMLCanvasElement;
   bakedWalkCanvas: HTMLCanvasElement;
   cardDataUrl: string;
+  frontDataUrl: string;
+  backDataUrl: string;
   isModularLayered: boolean;
 }
 
@@ -462,7 +464,20 @@ export class SpriteBaker {
     HAIR_OPTIONS.forEach((h) => {
       this.registerLayerImg(`walk_hair_${h.id}`, `/assets/ui/v2/layers/walk_hair_${h.id}.png`);
     });
-    for (const mid of ['cap', 'beanie', 'visor', 'glasses', 'backpack', 'crown'] as const) {
+    for (const mid of [
+      'cap',
+      'beanie',
+      'visor',
+      'glasses',
+      'shades',
+      'headphones',
+      'bandana',
+      'scarf',
+      'backpack',
+      'crown',
+      'halo',
+      'horns',
+    ] as const) {
       this.registerLayerImg(`walk_misc_${mid}`, `/assets/ui/v2/layers/walk_misc_${mid}.png`);
     }
     for (const hid of ['beret', 'cone', 'tophat', 'banana', 'propeller', 'magikarp', 'frog', 'tinfoil'] as const) {
@@ -556,10 +571,26 @@ export class SpriteBaker {
       cardCtx.drawImage(bakedWalkCanvas, 0, 0, fw, fh, 12, 36, 136, 172);
     }
 
+    const renderWalkCellDataUrl = (rowIdx: number): string => {
+      const c = document.createElement('canvas');
+      c.width = 64;
+      c.height = 64;
+      const g = c.getContext('2d');
+      if (g) {
+        g.imageSmoothingEnabled = false;
+        const fw = bakedWalkCanvas.width / 4;
+        const fh = bakedWalkCanvas.height / 4;
+        g.drawImage(bakedWalkCanvas, 0, rowIdx * fh, fw, fh, 0, 0, 64, 64);
+      }
+      return c.toDataURL('image/png');
+    };
+
     return {
       bakedCardCanvas,
       bakedWalkCanvas,
       cardDataUrl: bakedCardCanvas.toDataURL('image/png'),
+      frontDataUrl: renderWalkCellDataUrl(0),
+      backDataUrl: renderWalkCellDataUrl(1),
       isModularLayered: Boolean(walkBase && walkTop && walkBottom && walkHair),
     };
   }

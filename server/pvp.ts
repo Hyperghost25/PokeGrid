@@ -647,6 +647,8 @@ export class PvpManager {
     const waitingForOpponent = isA ? m.pendingActionA !== null : m.pendingActionB !== null;
     const opponentDisconnected = isA ? m.disconnectedB !== null : m.disconnectedA !== null;
 
+    const oppRec = this.opts.store.getPlayer(isA ? m.playerBId : m.playerAId);
+
     this.opts.sendToPlayer(targetId, {
       type: 'match_start',
       matchId: m.matchId,
@@ -654,6 +656,7 @@ export class PvpManager {
       myTeam: structuredClone(myTeam),
       oppActive: structuredClone(oppTeam[oppActiveIdx]),
       oppName: isA ? m.playerBName : m.playerAName,
+      oppProfile: oppRec?.profile ? structuredClone(oppRec.profile) : undefined,
       oppTeamCount: oppTeam.length,
       oppAliveCount: countAlive(oppTeam),
       activeIdx,

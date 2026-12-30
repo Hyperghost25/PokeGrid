@@ -481,3 +481,21 @@ test('pvpBottomHtml shows 4 moves with type, PP, effectiveness hint, switch list
   assert.match(html, /data-pvp-forfeit-confirm/);
   assert.equal(/BAG/i.test(html), false, 'No items allowed in PvP');
 });
+
+test('PvP match_start syncs oppProfile and BattleStageRenderer + SpriteBaker support custom front/back sprites', () => {
+  const pvpSrc = fs.readFileSync(path.join(ROOT, 'server/pvp.ts'), 'utf8');
+  assert.ok(pvpSrc.includes('oppProfile: oppRec?.profile'));
+
+  const bakerSrc = fs.readFileSync(path.join(ROOT, 'client/src/spriteBaker.ts'), 'utf8');
+  assert.ok(bakerSrc.includes('frontDataUrl: renderWalkCellDataUrl(0)'));
+  assert.ok(bakerSrc.includes('backDataUrl: renderWalkCellDataUrl(1)'));
+
+  const rendererSrc = fs.readFileSync(path.join(ROOT, 'client/src/presentation/battleRenderer.ts'), 'utf8');
+  assert.ok(rendererSrc.includes('customSprites?: { playerBackUrl?: string; enemyFrontUrl?: string }'));
+  assert.ok(rendererSrc.includes('this.customEnemyFrontUrl'));
+  assert.ok(rendererSrc.includes('this.customPlayerBackUrl'));
+
+  const hudSrc = fs.readFileSync(path.join(ROOT, 'client/src/gameHud.ts'), 'utf8');
+  assert.ok(hudSrc.includes('playerBackUrl,'));
+  assert.ok(hudSrc.includes('enemyFrontUrl,'));
+});

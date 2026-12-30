@@ -215,7 +215,20 @@ def generate_hair(base: Image.Image) -> None:
 
 
 def generate_misc(base: Image.Image) -> None:
-    items = ("cap", "beanie", "visor", "glasses", "backpack", "crown")
+    items = (
+        "cap",
+        "beanie",
+        "visor",
+        "glasses",
+        "backpack",
+        "crown",
+        "headphones",
+        "bandana",
+        "shades",
+        "scarf",
+        "halo",
+        "horns",
+    )
     for item in items:
         sheet = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
         px = sheet.load()
@@ -305,16 +318,105 @@ def generate_misc(base: Image.Image) -> None:
                         if (x - cx) % 2 == 0 and cy >= 1:
                             px[ox + x, oy + cy] = MID
 
+                elif item == "headphones":
+                    # Over-ear band + earcups
+                    for x in range(hx0 + 1, hx1):
+                        px[ox + x, oy + max(0, hy0 - 1)] = MID
+                    ey = hy0 + 8
+                    if row in (0, 1):
+                        for dy in range(3):
+                            px[ox + max(0, hx0 - 1), oy + ey + dy] = HI if dy == 1 else DARK
+                            px[ox + min(31, hx1 + 1), oy + ey + dy] = HI if dy == 1 else DARK
+                    elif row == 2:
+                        for dy in range(3):
+                            px[ox + cx, oy + ey + dy] = HI if dy == 1 else DARK
+                            px[ox + cx + 1, oy + ey + dy] = MID
+                    elif row == 3:
+                        for dy in range(3):
+                            px[ox + cx, oy + ey + dy] = HI if dy == 1 else DARK
+                            px[ox + cx - 1, oy + ey + dy] = MID
+
+                elif item == "bandana":
+                    by = hy0 + 4
+                    for x in range(hx0, hx1 + 1):
+                        px[ox + x, oy + by] = MID
+                        px[ox + x, oy + by + 1] = HI if row == 0 else SHAD
+                    if row == 1:
+                        px[ox + cx - 1, oy + by + 2] = MID
+                        px[ox + cx + 1, oy + by + 2] = MID
+                    elif row == 2:
+                        px[ox + hx1 + 1, oy + by + 1] = MID
+                        px[ox + hx1 + 2, oy + by + 2] = SHAD
+                    elif row == 3:
+                        px[ox + hx0 - 1, oy + by + 1] = MID
+                        px[ox + hx0 - 2, oy + by + 2] = SHAD
+
+                elif item == "shades":
+                    gy = hy0 + 9
+                    if row == 0:
+                        for x in range(cx - 4, cx + 5):
+                            px[ox + x, oy + gy] = DARK
+                        for x in (cx - 3, cx - 2, cx + 2, cx + 3):
+                            px[ox + x, oy + gy + 1] = DARK
+                        px[ox + cx - 3, oy + gy] = HI  # specular glint
+                        px[ox + cx + 2, oy + gy] = HI
+                    elif row == 2:
+                        for x in (hx0 + 1, hx0 + 2):
+                            px[ox + x, oy + gy] = DARK
+                            px[ox + x, oy + gy + 1] = DARK
+                        px[ox + hx0 + 3, oy + gy] = SHAD
+                    elif row == 3:
+                        for x in (hx1 - 2, hx1 - 1):
+                            px[ox + x, oy + gy] = DARK
+                            px[ox + x, oy + gy + 1] = DARK
+                        px[ox + hx1 - 3, oy + gy] = SHAD
+
+                elif item == "scarf":
+                    sy = 16
+                    for x in range(cx - 4, cx + 5):
+                        px[ox + x, oy + sy] = MID
+                        px[ox + x, oy + sy + 1] = SHAD
+                    if row == 0:
+                        for dy in range(2, 5):
+                            px[ox + cx + 2, oy + sy + dy] = HI if dy == 2 else MID
+                    elif row == 1:
+                        for dy in range(2, 4):
+                            px[ox + cx - 1, oy + sy + dy] = SHAD
+                    elif row == 2:
+                        px[ox + cx + 3, oy + sy + 2] = MID
+                    elif row == 3:
+                        px[ox + cx - 3, oy + sy + 2] = MID
+
+                elif item == "halo":
+                    hy = max(0, hy0 - 2)
+                    for x in range(cx - 3, cx + 4):
+                        px[ox + x, oy + hy] = HI if abs(x - cx) <= 2 else MID
+
+                elif item == "horns":
+                    hy = max(1, hy0 - 1)
+                    for side in (-1, 1):
+                        bx = cx + side * 4
+                        px[ox + bx, oy + hy + 1] = MID
+                        px[ox + bx + side, oy + hy] = HI
+                        if hy - 1 >= 0:
+                            px[ox + bx + side, oy + hy - 1] = HI
+
         sheet = add_outline(sheet)
         sheet.save(LAYERS_DIR / f"walk_misc_{item}.png", "PNG")
 
 
 def main() -> None:
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--only", choices=("all", "misc"), default="misc")
+    args = parser.parse_args()
+
     base = Image.open(LAYERS_DIR / "walk_base_boy.png").convert("RGBA")
-    generate_tops(base)
-    generate_hair(base)
+    if args.only == "all":
+        generate_tops(base)
+        generate_hair(base)
     generate_misc(base)
-    print("Generated walk_top_*, walk_hair_*, walk_misc_* in", LAYERS_DIR)
+    print(f"Generated {args.only} sheets in", LAYERS_DIR)
 
 
 if __name__ == "__main__":

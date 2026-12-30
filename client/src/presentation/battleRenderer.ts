@@ -91,6 +91,8 @@ export class BattleStageRenderer {
   private playerMaskEl: HTMLDivElement | null = null;
   private enemyTrainerEl: HTMLImageElement | null = null;
   private playerTrainerEl: HTMLDivElement | null = null;
+  private customPlayerBackUrl: string | undefined = undefined;
+  private customEnemyFrontUrl: string | undefined = undefined;
   private bottomWrapEl: HTMLElement | null = null;
 
   private selectedMoveIdx = 0;
@@ -153,11 +155,14 @@ export class BattleStageRenderer {
     alreadyOwned: boolean,
     terrain: string,
     playerGender: 'boy' | 'girl',
-    initialMessage: string
+    initialMessage: string,
+    customSprites?: { playerBackUrl?: string; enemyFrontUrl?: string }
   ): void {
     this.cancelAnimations();
     this.activeWeather = 'none';
     this.selectedMoveIdx = 0;
+    this.customPlayerBackUrl = customSprites?.playerBackUrl;
+    this.customEnemyFrontUrl = customSprites?.enemyFrontUrl;
 
     const eSpecies = this.db.species[enemy.species];
     const pSpecies = this.db.species[lead.species];
@@ -197,7 +202,14 @@ export class BattleStageRenderer {
             <img class="fr-grass-pad-img player" src="/assets/ui/v2/ui_battle_pad_player.png" alt="" />
             <img class="fr-mon-sprite" src="${getSpriteUrl(lead.species, 'back', lead.isShiny)}" style="--sprite-offset-y:${pSpecies?.backYOffset ?? 0}px;--sprite-elevation:0px" alt="${lead.name}" />
             <div class="fr-mon-mask-fx" style="--sprite-offset-y:${pSpecies?.backYOffset ?? 0}px;--sprite-elevation:0px" aria-hidden="true"></div>
-            <div class="fr-trainer-player-sprite" style="display:none;background-image:url('/assets/ui/trainers/${playerGender === 'girl' ? 'leaf' : 'red'}_back_sheet.png')"></div>
+            <div class="fr-trainer-player-sprite" style="display:none;background-image:url('${
+              this.customPlayerBackUrl ??
+              `/assets/ui/trainers/${playerGender === 'girl' ? 'leaf' : 'red'}_back_sheet.png`
+            }')${
+              this.customPlayerBackUrl
+                ? ';background-size:64px 64px;background-position:center bottom;image-rendering:pixelated'
+                : ''
+            }"></div>
           </div>
 
           <div class="fr-hb-player v2">
@@ -384,9 +396,13 @@ export class BattleStageRenderer {
           if (this.enemyHbEl) this.enemyHbEl.style.transform = 'translateX(-120%)';
           if (this.playerHbEl) this.playerHbEl.style.transform = 'translateX(120%)';
 
-          if (ev.isTrainer && ev.trainerPic && this.enemyTrainerEl && this.enemySpriteEl) {
+          if (ev.isTrainer && (ev.trainerPic || this.customEnemyFrontUrl) && this.enemyTrainerEl && this.enemySpriteEl) {
             this.enemySpriteEl.style.opacity = '0';
-            this.enemyTrainerEl.src = `/assets/ui/trainers/${ev.trainerPic}_front.png`;
+            this.enemyTrainerEl.src =
+              this.customEnemyFrontUrl ?? `/assets/ui/trainers/${ev.trainerPic}_front.png`;
+            if (this.customEnemyFrontUrl) {
+              this.enemyTrainerEl.style.imageRendering = 'pixelated';
+            }
             this.enemyTrainerEl.style.display = 'block';
             await ctx.tweenFrames(32, (p) => {
               if (this.enemyTrainerEl) {
@@ -424,8 +440,10 @@ export class BattleStageRenderer {
             const seq = [0, 1, 2, 3, 4];
             await ctx.tweenFrames(32, (p) => {
               if (!this.playerTrainerEl) return;
-              const frame = seq[Math.min(seq.length - 1, Math.floor(p * seq.length))];
-              this.playerTrainerEl.style.backgroundPosition = `0 -${frame * 64}px`;
+              if (!this.customPlayerBackUrl) {
+                const frame = seq[Math.min(seq.length - 1, Math.floor(p * seq.length))];
+                this.playerTrainerEl.style.backgroundPosition = `0 -${frame * 64}px`;
+              }
               this.playerTrainerEl.style.transform = `translateX(${-90 * p}px)`;
               this.playerTrainerEl.style.opacity = String(1 - p * 0.9);
             });

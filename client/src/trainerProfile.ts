@@ -11,7 +11,13 @@ export type HeadgearId =
   | 'beret'
   | 'visor'
   | 'glasses'
+  | 'shades'
+  | 'headphones'
+  | 'bandana'
+  | 'scarf'
   | 'backpack'
+  | 'halo'
+  | 'horns'
   | 'cone'
   | 'tophat'
   | 'banana'
@@ -83,9 +89,15 @@ export const HEADGEAR_OPTIONS: Array<{ id: HeadgearId; label: string; group: 'st
   { id: 'cap', label: 'Cap', group: 'std' },
   { id: 'beanie', label: 'Beanie', group: 'std' },
   { id: 'visor', label: 'Visor', group: 'std' },
+  { id: 'bandana', label: 'Bandana', group: 'std' },
   { id: 'glasses', label: 'Glasses', group: 'std' },
+  { id: 'shades', label: 'Shades', group: 'std' },
+  { id: 'headphones', label: 'Phones', group: 'std' },
+  { id: 'scarf', label: 'Scarf', group: 'std' },
   { id: 'backpack', label: 'Backpack', group: 'std' },
   { id: 'crown', label: 'Crown', group: 'std' },
+  { id: 'halo', label: 'Halo', group: 'std' },
+  { id: 'horns', label: 'Horns', group: 'std' },
   { id: 'none', label: 'None', group: 'std' },
   { id: 'beret', label: 'Safari', group: 'funny' },
   { id: 'cone', label: 'Cone Head', group: 'funny' },

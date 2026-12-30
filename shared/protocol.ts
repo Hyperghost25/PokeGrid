@@ -468,6 +468,7 @@ export type ServerMessage =
       myTeam: unknown[];
       oppActive: unknown;
       oppName?: string;
+      oppProfile?: unknown;
       oppTeamCount?: number;
       oppAliveCount?: number;
       activeIdx?: number;

@@ -678,6 +678,7 @@ async function bootstrap(): Promise<void> {
     getEventCode: () => mpClient.getEventCode(),
     onDisconnectForReset: () => mpClient.disconnect(),
   });
+  gameHud.setSpriteBaker(baker);
   gameHud.setTrainerProfile(activeProfile, bakedAssets, activeProfile.hasCompletedOnboarding);
   baker.preloadAll(() => {
     if (!activeOnboarding) {

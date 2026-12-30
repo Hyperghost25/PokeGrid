@@ -21,8 +21,14 @@ EXPECTED = {
         "walk_misc_beanie.png",
         "walk_misc_visor.png",
         "walk_misc_glasses.png",
+        "walk_misc_shades.png",
+        "walk_misc_headphones.png",
+        "walk_misc_bandana.png",
+        "walk_misc_scarf.png",
         "walk_misc_backpack.png",
         "walk_misc_crown.png",
+        "walk_misc_halo.png",
+        "walk_misc_horns.png",
         "walk_hat_beret.png",
     ],
     "misc_fixed": [
@@ -107,12 +113,12 @@ def audit_layers(preview_out: Path | None) -> int:
                     if not bb:
                         if not (
                             (fname == "walk_misc_backpack.png" and row == 0)
-                            or (fname == "walk_misc_glasses.png" and row == 1)
+                            or (fname in ("walk_misc_glasses.png", "walk_misc_shades.png") and row == 1)
                         ):
                             empty_frames.append(f"r{row}c{col}")
                         continue
                     cx = (bb[0] + bb[2]) / 2.0
-                    if fname != "walk_misc_glasses.png":
+                    if fname not in ("walk_misc_glasses.png", "walk_misc_shades.png"):
                         max_dx = max(max_dx, abs(cx - base_cx[row]))
                     if row == 0 and col == 0:
                         min_y_r0, max_y_r0 = bb[1], bb[3]
@@ -121,7 +127,7 @@ def audit_layers(preview_out: Path | None) -> int:
                 issues.append(f"EMPTY FRAMES {fname}: {','.join(empty_frames)}")
             if max_dx > 4.5:
                 issues.append(f"MISALIGNED X {fname}: max_dx={max_dx:.1f}px")
-            if cat in ("misc_tint", "misc_fixed") and fname != "walk_misc_backpack.png":
+            if cat in ("misc_tint", "misc_fixed") and fname not in ("walk_misc_backpack.png", "walk_misc_scarf.png"):
                 if min_y_r0 > 13 or max_y_r0 > 20:
                     issues.append(f"SUSPECT HEAD Y {fname}: y=({min_y_r0}..{max_y_r0})")
             if cat in ("top", "bottom", "hair", "misc_tint"):
@@ -139,11 +145,15 @@ def audit_layers(preview_out: Path | None) -> int:
             ("walk_base_girl", "walk_bottom_shorts", "walk_top_tshirt", "walk_hair_bob", "walk_misc_glasses", (37, 137, 230), (159, 131, 88), (45, 104, 196), (55, 65, 81)),
             ("walk_base_boy", "walk_bottom_jeans", "walk_top_hoodie", "walk_hair_spiky", "walk_hat_beret", (200, 138, 75), (33, 69, 133), (117, 70, 41), (31, 169, 104)),
             ("walk_base_girl", "walk_bottom_skirt", "walk_top_tshirt", "walk_hair_wavy", "walk_hat_magikarp", (245, 158, 11), (155, 53, 69), (180, 194, 212), None),
-            ("walk_base_boy", "walk_bottom_shorts", "walk_top_vest", "walk_hair_bob", "walk_hat_frog", (61, 69, 88), (57, 110, 198), (117, 70, 41), None),
-            ("walk_base_girl", "walk_bottom_cargo", "walk_top_jacket", "walk_hair_ponytail", "walk_misc_crown", (226, 70, 58), (43, 58, 103), (217, 155, 56), (245, 158, 11)),
+            ("walk_base_boy", "walk_bottom_shorts", "walk_top_vest", "walk_hair_bob", "walk_misc_headphones", (61, 69, 88), (57, 110, 198), (117, 70, 41), (229, 57, 53)),
+            ("walk_base_girl", "walk_bottom_cargo", "walk_top_jacket", "walk_hair_ponytail", "walk_misc_scarf", (226, 70, 58), (43, 58, 103), (217, 155, 56), (245, 158, 11)),
+            ("walk_base_boy", "walk_bottom_jeans", "walk_top_tshirt", "walk_hair_spiky", "walk_misc_shades", (37, 137, 230), (57, 110, 198), (44, 49, 64), (55, 65, 81)),
+            ("walk_base_girl", "walk_bottom_skirt", "walk_top_hoodie", "walk_hair_wavy", "walk_misc_bandana", (129, 73, 214), (43, 58, 103), (179, 60, 52), (245, 158, 11)),
+            ("walk_base_boy", "walk_bottom_cargo", "walk_top_jacket", "walk_hair_spiky", "walk_misc_halo", (226, 70, 58), (67, 75, 92), (44, 49, 64), (245, 158, 11)),
+            ("walk_base_girl", "walk_bottom_shorts", "walk_top_vest", "walk_hair_bob", "walk_misc_horns", (33, 155, 101), (159, 131, 88), (179, 60, 52), (229, 57, 53)),
         ]
-        # Render row 0..3 col 0 (4 directions) for all 8 combos side-by-side
-        sheet = Image.new("RGBA", (8 * 96, 4 * 96), (24, 28, 42, 255))
+        # Render row 0..3 col 0 (4 directions) for all 12 combos side-by-side
+        sheet = Image.new("RGBA", (len(combos) * 96, 4 * 96), (24, 28, 42, 255))
         for idx, (b, bt, tp, hr, ms, tc, bc, hc, mc) in enumerate(combos):
             comp = Image.open(LAYERS_DIR / f"{b}.png").convert("RGBA")
             for fname, col in ((f"{bt}.png", bc), (f"{tp}.png", tc), (f"{hr}.png", hc), (f"{ms}.png", mc)):
