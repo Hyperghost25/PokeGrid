@@ -517,8 +517,11 @@ export function buildWorldScene(
         prof.name = p.name;
         prof.gender = p.gender;
         prof.archetype = (p.archetype as typeof prof.archetype) ?? 'ace';
+        if (p.topId) prof.topId = p.topId as typeof prof.topId;
+        if (p.bottomId) prof.bottomId = p.bottomId as typeof prof.bottomId;
         prof.hairId = (p.hairId as typeof prof.hairId) ?? 'spiky';
         prof.headgearId = (p.headgearId as typeof prof.headgearId) ?? 'cap';
+        prof.miscId = (p.miscId as typeof prof.miscId) ?? prof.headgearId;
         if (p.ramps) prof.ramps = p.ramps;
         const baked = baker.bakeCharacterAssets(prof);
 

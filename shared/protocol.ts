@@ -172,8 +172,11 @@ export type PublicPlayerRecord = Omit<PlayerRecord, 'tokenHash' | 'eventCode'>;
 export interface PlayerLook {
   archetype: string;
   gender: 'boy' | 'girl';
+  topId?: string;
+  bottomId?: string;
   hairId: string;
   headgearId: string;
+  miscId?: string;
   ramps?: TrainerProfile['ramps'] | null;
 }
 

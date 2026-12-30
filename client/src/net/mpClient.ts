@@ -42,8 +42,11 @@ export interface RemotePlayerState {
   name: string;
   archetype: string;
   gender: 'boy' | 'girl';
+  topId?: string;
+  bottomId?: string;
   hairId: string;
   headgearId: string;
+  miscId?: string;
   ramps?: TrainerProfile['ramps'] | null;
   row: number;
   col: number;
@@ -242,8 +245,11 @@ function nearbyToRemote(p: NearbyPlayer): RemotePlayerState {
     name: p.name,
     archetype: p.profile.archetype,
     gender: p.profile.gender,
+    topId: p.profile.topId,
+    bottomId: p.profile.bottomId,
     hairId: p.profile.hairId,
     headgearId: p.profile.headgearId,
+    miscId: p.profile.miscId,
     ramps: p.profile.ramps ?? null,
     row: p.row,
     col: p.col,

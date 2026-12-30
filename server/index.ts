@@ -825,6 +825,14 @@ export function createPokeGridServer(options: PokeGridServerOptions = {}): PokeG
         }
 
         rec.state = check.sanitizedState;
+        if (check.sanitizedState.trainerProfile) {
+          const tp = check.sanitizedState.trainerProfile;
+          rec.profile = {
+            ...rec.profile,
+            ...tp,
+            name: rec.name,
+          };
+        }
         rec.saveVersion = msg.version;
         rec.lastSeen = Date.now();
         store.scheduleSave();
@@ -1198,8 +1206,11 @@ export function createPokeGridServer(options: PokeGridServerOptions = {}): PokeG
             profile: {
               archetype: other.profile.archetype,
               gender: other.profile.gender,
+              topId: other.profile.topId,
+              bottomId: other.profile.bottomId,
               hairId: other.profile.hairId,
               headgearId: other.profile.headgearId,
+              miscId: other.profile.miscId,
               ramps: other.profile.ramps,
             },
             busy: pvp.isPlayerBusy(other.playerId),
