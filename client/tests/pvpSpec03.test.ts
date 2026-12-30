@@ -487,8 +487,8 @@ test('PvP match_start syncs oppProfile and BattleStageRenderer + SpriteBaker sup
   assert.ok(pvpSrc.includes('oppProfile: oppRec?.profile'));
 
   const bakerSrc = fs.readFileSync(path.join(ROOT, 'client/src/spriteBaker.ts'), 'utf8');
-  assert.ok(bakerSrc.includes('frontDataUrl: renderWalkCellDataUrl(0)'));
-  assert.ok(bakerSrc.includes('backDataUrl: renderWalkCellDataUrl(1)'));
+  assert.ok(bakerSrc.includes('frontDataUrl: cardDataUrl'));
+  assert.ok(bakerSrc.includes('backDataUrl,'));
 
   const rendererSrc = fs.readFileSync(path.join(ROOT, 'client/src/presentation/battleRenderer.ts'), 'utf8');
   assert.ok(rendererSrc.includes('customSprites?: { playerBackUrl?: string; enemyFrontUrl?: string }'));

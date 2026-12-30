@@ -443,6 +443,66 @@ function getNoveltyWalkCapRamp(headgearId: HeadgearId, fallback: ColorRamp): Col
   }
 }
 
+function recolorBattleBackSheet(
+  src: HTMLImageElement,
+  profile: TrainerProfile
+): HTMLCanvasElement {
+  const w = src.naturalWidth || 64;
+  const h = src.naturalHeight || 320;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return canvas;
+
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(src, 0, 0, w, h);
+  const imgData = ctx.getImageData(0, 0, w, h);
+  const d = imgData.data;
+
+  for (let i = 0; i < d.length; i += 4) {
+    if (d[i + 3] < 128) continue;
+    const r = d[i];
+    const g = d[i + 1];
+    const b = d[i + 2];
+    if (isLockedOutlineOrWhite(r, g, b)) continue;
+
+    const py = Math.floor(i / 4 / w) % 64;
+    let out: [number, number, number] | null = null;
+    if (r > 180 && g > 130 && b > 95 && r > g && g >= b - 8) {
+      // Skin
+      out = recolorPreservingContrast(r, g, b, 0.80, profile.ramps.skin, 1.0);
+    } else if (r >= 80 && r <= 160 && g >= 50 && g <= 115 && b <= 90 && r > g && g > b) {
+      // Hair (brown tones)
+      out = recolorPreservingContrast(r, g, b, 0.42, profile.ramps.hair);
+    } else if (r > 165 && g > 120 && b < 120 && r - b > 60) {
+      // Yellow/tan backpack
+      out = recolorPreservingContrast(r, g, b, 0.62, profile.ramps.backpack);
+    } else if (r > 160 && g < 130 && b < 120 && r - g > 45) {
+      // Red cap (upper head) or vest (torso)
+      out = recolorPreservingContrast(
+        r,
+        g,
+        b,
+        0.58,
+        py < 28 ? profile.ramps.headgear : profile.ramps.jacket
+      );
+    } else if (b > 110 && b - r > 20) {
+      // Navy/blue undershirt or trim
+      out = recolorPreservingContrast(r, g, b, 0.45, profile.ramps.jacket);
+    }
+
+    if (out) {
+      d[i] = out[0];
+      d[i + 1] = out[1];
+      d[i + 2] = out[2];
+    }
+  }
+
+  ctx.putImageData(imgData, 0, 0);
+  return canvas;
+}
+
 /**
  * Unified Offscreen Character Baker:
  * Contrast-preserving HSL recolor + 3-layer Z-order composition
@@ -483,6 +543,29 @@ export class SpriteBaker {
     for (const hid of ['beret', 'cone', 'tophat', 'banana', 'propeller', 'magikarp', 'frog', 'tinfoil'] as const) {
       this.registerLayerImg(`walk_hat_${hid}`, `/assets/ui/v2/layers/walk_hat_${hid}.png`);
     }
+    this.registerLayerImg('card_base_ace', '/assets/ui/v2/layers/card_base_ace.png');
+    this.registerLayerImg('card_base_girl_ace', '/assets/ui/v2/layers/card_base_girl_ace.png');
+    HAIR_OPTIONS.forEach((h) => {
+      this.registerLayerImg(`card_hair_${h.id}`, `/assets/ui/v2/layers/card_hair_${h.id}.png`);
+    });
+    for (const hid of [
+      'cap',
+      'beanie',
+      'beret',
+      'visor',
+      'cone',
+      'tophat',
+      'banana',
+      'crown',
+      'propeller',
+      'magikarp',
+      'frog',
+      'tinfoil',
+    ] as const) {
+      this.registerLayerImg(`card_hat_${hid}`, `/assets/ui/v2/layers/card_hat_${hid}.png`);
+    }
+    this.registerLayerImg('battle_back_boy', '/assets/ui/trainers/red_back_sheet.png');
+    this.registerLayerImg('battle_back_girl', '/assets/ui/trainers/leaf_back_sheet.png');
   }
 
   private registerLayerImg(key: string, src: string): void {
@@ -558,20 +641,57 @@ export class SpriteBaker {
       bakedWalkCanvas = recolorLegacyWalkSheet(this.legacyWalkImg, profile);
     }
 
-    // 2. Card Portrait Canvas (160x224) rendered from the baked front-idle sprite
-    // so the Trainer Card and overworld sprite always match 1:1.
-    const bakedCardCanvas = document.createElement('canvas');
-    bakedCardCanvas.width = 160;
-    bakedCardCanvas.height = 224;
-    const cardCtx = bakedCardCanvas.getContext('2d');
-    if (cardCtx) {
-      cardCtx.imageSmoothingEnabled = false;
-      const fw = bakedWalkCanvas.width / 4;
-      const fh = bakedWalkCanvas.height / 4;
-      cardCtx.drawImage(bakedWalkCanvas, 0, 0, fw, fh, 12, 36, 136, 172);
+    // 2. Full-Body Card Portrait Canvas (160x224: Base -> Hair -> Hat)
+    const cardBase =
+      modularOverrides?.cardBase ??
+      this.getReadyImg(profile.gender === 'girl' ? 'card_base_girl_ace' : 'card_base_ace') ??
+      this.getReadyImg('card_base_ace');
+    const cardHair = modularOverrides?.walkHair ? undefined : this.getReadyImg(`card_hair_${profile.hairId}`);
+    const cardHat =
+      miscId === 'none'
+        ? undefined
+        : modularOverrides?.cardHeadgear ?? this.getReadyImg(`card_hat_${miscId}`);
+
+    let bakedCardCanvas: HTMLCanvasElement;
+    if (cardBase) {
+      bakedCardCanvas = recolorReservedBaseLayer(cardBase, profile);
+      const cardCtx = bakedCardCanvas.getContext('2d');
+      if (cardCtx) {
+        cardCtx.imageSmoothingEnabled = false;
+        if (cardHair) {
+          cardCtx.drawImage(recolorGrayscaleOverlay(cardHair, profile.ramps.hair), 0, 0);
+        }
+        if (cardHat) {
+          cardCtx.drawImage(
+            FIXED_COLOR_HEADGEAR.has(miscId)
+              ? cardHat
+              : recolorGrayscaleOverlay(cardHat, profile.ramps.headgear),
+            0,
+            0
+          );
+        }
+      }
+    } else {
+      bakedCardCanvas = document.createElement('canvas');
+      bakedCardCanvas.width = 160;
+      bakedCardCanvas.height = 224;
+      const cardCtx = bakedCardCanvas.getContext('2d');
+      if (cardCtx) {
+        cardCtx.imageSmoothingEnabled = false;
+        const fw = bakedWalkCanvas.width / 4;
+        const fh = bakedWalkCanvas.height / 4;
+        cardCtx.drawImage(bakedWalkCanvas, 0, 0, fw, fh, 12, 36, 136, 172);
+      }
     }
 
-    const renderWalkCellDataUrl = (rowIdx: number): string => {
+    // 3. 5-frame Battle Back-Throw Sheet (64x320) recolored to player's ramps
+    const battleBackImg = this.getReadyImg(
+      profile.gender === 'girl' ? 'battle_back_girl' : 'battle_back_boy'
+    );
+    let backDataUrl = '';
+    if (battleBackImg) {
+      backDataUrl = recolorBattleBackSheet(battleBackImg, profile).toDataURL('image/png');
+    } else {
       const c = document.createElement('canvas');
       c.width = 64;
       c.height = 64;
@@ -580,17 +700,19 @@ export class SpriteBaker {
         g.imageSmoothingEnabled = false;
         const fw = bakedWalkCanvas.width / 4;
         const fh = bakedWalkCanvas.height / 4;
-        g.drawImage(bakedWalkCanvas, 0, rowIdx * fh, fw, fh, 0, 0, 64, 64);
+        g.drawImage(bakedWalkCanvas, 0, fh, fw, fh, 0, 0, 64, 64);
       }
-      return c.toDataURL('image/png');
-    };
+      backDataUrl = c.toDataURL('image/png');
+    }
+
+    const cardDataUrl = bakedCardCanvas.toDataURL('image/png');
 
     return {
       bakedCardCanvas,
       bakedWalkCanvas,
-      cardDataUrl: bakedCardCanvas.toDataURL('image/png'),
-      frontDataUrl: renderWalkCellDataUrl(0),
-      backDataUrl: renderWalkCellDataUrl(1),
+      cardDataUrl,
+      frontDataUrl: cardDataUrl,
+      backDataUrl,
       isModularLayered: Boolean(walkBase && walkTop && walkBottom && walkHair),
     };
   }

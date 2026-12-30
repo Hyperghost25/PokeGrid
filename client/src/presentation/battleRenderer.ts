@@ -205,11 +205,7 @@ export class BattleStageRenderer {
             <div class="fr-trainer-player-sprite" style="display:none;background-image:url('${
               this.customPlayerBackUrl ??
               `/assets/ui/trainers/${playerGender === 'girl' ? 'leaf' : 'red'}_back_sheet.png`
-            }')${
-              this.customPlayerBackUrl
-                ? ';background-size:64px 64px;background-position:center bottom;image-rendering:pixelated'
-                : ''
-            }"></div>
+            }');image-rendering:pixelated"></div>
           </div>
 
           <div class="fr-hb-player v2">
@@ -440,10 +436,8 @@ export class BattleStageRenderer {
             const seq = [0, 1, 2, 3, 4];
             await ctx.tweenFrames(32, (p) => {
               if (!this.playerTrainerEl) return;
-              if (!this.customPlayerBackUrl) {
-                const frame = seq[Math.min(seq.length - 1, Math.floor(p * seq.length))];
-                this.playerTrainerEl.style.backgroundPosition = `0 -${frame * 64}px`;
-              }
+              const frame = seq[Math.min(seq.length - 1, Math.floor(p * seq.length))];
+              this.playerTrainerEl.style.backgroundPosition = `0 -${frame * 64}px`;
               this.playerTrainerEl.style.transform = `translateX(${-90 * p}px)`;
               this.playerTrainerEl.style.opacity = String(1 - p * 0.9);
             });
