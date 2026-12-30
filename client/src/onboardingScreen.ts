@@ -89,7 +89,8 @@ export class OnboardingScreen {
     private readonly baker: SpriteBaker,
     initialProfile: TrainerProfile,
     private readonly mode: OnboardingMode,
-    private readonly callbacks: OnboardingCallbacks
+    private readonly callbacks: OnboardingCallbacks,
+    private readonly starterLevel = 8
   ) {
     this.draft = structuredClone(initialProfile);
     this.step = mode === 'customize' ? 1 : 0;
@@ -348,7 +349,10 @@ export class OnboardingScreen {
           ${
             this.mode === 'onboarding'
               ? `<button type="button" class="pg-game-btn secondary" id="pg-onboard-back">◀ BACK</button>
-                 <button type="button" class="pg-game-btn primary" id="pg-onboard-next">PICK PARTNER ▸</button>`
+                 <div class="pg-btn-cluster">
+                   <button type="button" class="pg-game-btn secondary" id="pg-onboard-skip-look">SKIP</button>
+                   <button type="button" class="pg-game-btn primary" id="pg-onboard-next">PICK PARTNER ▸</button>
+                 </div>`
               : `<button type="button" class="pg-game-btn secondary" id="pg-onboard-replay">REPLAY OAK</button>
                  <div class="pg-btn-cluster">
                    <button type="button" class="pg-game-btn secondary" id="pg-onboard-cancel">CANCEL</button>
@@ -398,7 +402,7 @@ export class OnboardingScreen {
               <h2>WELCOME, ${this.draft.name || 'RED'}!</h2>
               <div class="pg-pass-rows">
                 <div><span>CLASS</span><strong>${archPreset.label}</strong></div>
-                <div><span>LEAD MON</span><strong>${starterMeta.name} Lv.5</strong></div>
+                <div><span>LEAD MON</span><strong>${starterMeta.name} Lv.${this.starterLevel}</strong></div>
                 <div><span>OVERWORLD</span><strong>SYNCED 4×4 WALK</strong></div>
               </div>
               <div class="pg-pass-sprites-row">
@@ -450,6 +454,10 @@ export class OnboardingScreen {
 
   private bindEvents(): void {
     this.root.querySelector('#pg-onboard-skip')?.addEventListener('click', () => this.finish(true));
+    this.root.querySelector('#pg-onboard-skip-look')?.addEventListener('click', () => {
+      this.step = 2;
+      this.render();
+    });
     this.root.querySelector('#pg-onboard-back')?.addEventListener('click', () => {
       this.step = Math.max(0, this.step - 1);
       this.render();

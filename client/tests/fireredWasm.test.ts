@@ -225,41 +225,14 @@ test('firered.wasm applies Potion and Ether in battle and syncs HP, PP, and bag 
   assert.ok(state.party[0]!.hp > damagedHp, 'Potion should have healed HP above damaged start');
 });
 
-test('firered.wasm executes native PVP battle with host-controlled opponent moves', async () => {
-  const wasm = await FireRedWasmEngine.fromBytes(wasmBytes);
-  wasm.reset(321);
-
-  const state = createInitialGameState(createDefaultProfile(), db, makeSeededRng());
-  const pika = createMon(db, 'pikachu', 50, undefined, makeSeededRng());
-  pika.moves = [toMoveSlot(db, db.moves['87']!)]; // Thunder
-  state.party = [pika];
-
-  const enemySquirtle = createMon(db, 'squirtle', 5, undefined, makeSeededRng());
-  enemySquirtle.moves = [toMoveSlot(db, db.moves['33']!)]; // Tackle
-
-  wasm.syncStateToWasm(state, db);
-  wasm.syncPeerPartyToWasm([enemySquirtle], db);
-  wasm.startPvpBattle(999, 'building');
-
-  let input = wasm.stepUntilInput(700);
-  while (input === HostInputMode.ENEMY_WAIT) {
-    wasm.submitEnemyAction(0, 0);
-    input = wasm.stepUntilInput(700);
-  }
-  assert.equal(input, HostInputMode.ACTION, 'PVP battle should reach Action menu');
-
-  wasm.submitInput(HostInputMode.ACTION, 0, 0); // FIGHT
-  input = wasm.stepUntilInput(60);
-  assert.equal(input, HostInputMode.MOVE);
-
-  wasm.submitInput(HostInputMode.MOVE, 0, 1); // Thunder
-  input = wasm.stepUntilInput(1500);
-  while (input === HostInputMode.ENEMY_WAIT) {
-    wasm.submitEnemyAction(0, 0);
-    input = wasm.stepUntilInput(1500);
-  }
-  assert.equal(input, HostInputMode.OVER, 'Lv50 Thunder should KO Lv5 Squirtle in native WASM PVP');
-  assert.equal(wasm.getBattleOutcome(), BattleOutcome.WON);
+test('firered.wasm omits removed broken D1 PvP exports and syncPeerPartyToWasm', async () => {
+  const mod = await WebAssembly.compile(wasmBytes);
+  const exportNames = new Set(WebAssembly.Module.exports(mod).map((e) => e.name));
+  assert.equal(exportNames.has('fr_start_pvp_battle'), false, 'fr_start_pvp_battle must be removed (D1)');
+  assert.equal(exportNames.has('fr_submit_enemy_action'), false, 'fr_submit_enemy_action must be removed (D1)');
+  assert.equal('syncPeerPartyToWasm' in FireRedWasmEngine.prototype, false, 'syncPeerPartyToWasm must be removed (D1)');
+  assert.equal('startPvpBattle' in FireRedWasmEngine.prototype, false, 'startPvpBattle must be removed (D1)');
+  assert.equal('submitEnemyAction' in FireRedWasmEngine.prototype, false, 'submitEnemyAction must be removed (D1)');
 });
 
 test('firered.wasm renders real m4a PCM audio for FireRed BGM, SFX, and Pokémon cries', async () => {

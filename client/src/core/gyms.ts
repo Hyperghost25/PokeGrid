@@ -4,6 +4,21 @@ import type { StorageAdapter } from '../storage/browserStorage.ts';
 export const GYM_ACTIVE_TICKET_KEY = 'pokegrid_gym_active_ticket_v1';
 export const GYM_PENDING_RESULTS_KEY = 'pokegrid_gym_pending_results_v1';
 
+/** Team levels per earned-badge tier (0, 1, 2, 3+ badges). Single source of truth for server and client HUD. */
+export const GYM_TIER_LEVELS: readonly (readonly number[])[] = [
+  [9, 10],
+  [14, 15, 16],
+  [20, 21, 22],
+  [26, 26, 27, 28],
+];
+
+/** Highest (ace) level of the next gym challenge for a player holding `badgesEarned` badges. */
+export function getNextGymAceLevel(badgesEarned: number): number {
+  const tierIdx = Math.max(0, Math.min(GYM_TIER_LEVELS.length - 1, Math.trunc(badgesEarned)));
+  const levels = GYM_TIER_LEVELS[tierIdx];
+  return levels[levels.length - 1];
+}
+
 export const GYM_LOSS_HINTS: Record<string, GymLossHint> = {
   rock: {
     gymId: 'rock',

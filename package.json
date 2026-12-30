@@ -6,7 +6,9 @@
   "scripts": {
     "start": "node server/index.ts",
     "build": "npm --prefix client run build",
-    "test": "npm --prefix client test"
+    "test": "npm --prefix client test",
+    "loadtest": "node scripts/loadtest.ts",
+    "test:e2e": "npx playwright test"
   },
   "dependencies": {
     "ws": "^8.18.0"

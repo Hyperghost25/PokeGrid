@@ -547,11 +547,22 @@ test('E2E: catch/sync, offline catch/reload/reconnect, forged save logging, and 
     wsA.send(JSON.stringify({ type: 'sync_state', version: 2, state: forgedLvl }));
     await rejLvlP;
 
-    const adminRes = await httpRequest(port, 'GET', '/api/admin/rejected-saves');
-    assert.equal(adminRes.status, 200);
-    const rejList = (adminRes.json().rejectedSaves as Array<{ playerId: string; reason: string }>);
-    assert.ok(rejList.some((r) => r.playerId === jA.playerId && r.reason === 'master_ball_not_allowed'));
-    assert.ok(rejList.some((r) => r.playerId === jA.playerId && r.reason === 'level_above_cap'));
+    const prevAdminToken = process.env.ADMIN_TOKEN;
+    process.env.ADMIN_TOKEN = 'save-identity-admin-test';
+    try {
+      const unauthAdminRes = await httpRequest(port, 'GET', '/api/admin/rejected-saves');
+      assert.equal(unauthAdminRes.status, 401);
+      const adminRes = await httpRequest(port, 'GET', '/api/admin/rejected-saves', undefined, {
+        Authorization: 'Bearer save-identity-admin-test',
+      });
+      assert.equal(adminRes.status, 200);
+      const rejList = (adminRes.json().rejectedSaves as Array<{ playerId: string; reason: string }>);
+      assert.ok(rejList.some((r) => r.playerId === jA.playerId && r.reason === 'master_ball_not_allowed'));
+      assert.ok(rejList.some((r) => r.playerId === jA.playerId && r.reason === 'level_above_cap'));
+    } finally {
+      if (prevAdminToken === undefined) delete process.env.ADMIN_TOKEN;
+      else process.env.ADMIN_TOKEN = prevAdminToken;
+    }
 
     // Forged save by A with 8 badges strips badges server-side
     const forgedBadges = structuredClone(stateA);

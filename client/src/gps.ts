@@ -1,5 +1,309 @@
 import type { Direction, GpsMeta } from './types';
 
+/** Great-circle distance in meters between two WGS84 coordinates. */
+export function haversineDistanceM(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371000;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
+}
+
+export interface GpsFilterOptions {
+  maxAccuracyM: number;
+  avgWindow: number;
+  minMoveM: number;
+  sendIntervalMs: number;
+  speedLockKmh: number;
+  speedLockDurationMs: number;
+}
+
+export interface GpsReading {
+  lat: number;
+  lon: number;
+  accuracy: number;
+  tsMs: number;
+}
+
+export interface GpsFilterResult {
+  accepted: boolean;
+  reason?: 'accuracy' | 'min_move' | 'rate_limit';
+  sendNow: boolean;
+  lat?: number;
+  lon?: number;
+  tsMs?: number;
+}
+
+const DEFAULT_GPS_FILTER_OPTIONS: GpsFilterOptions = {
+  maxAccuracyM: 25,
+  avgWindow: 3,
+  minMoveM: 4,
+  sendIntervalMs: 2000,
+  speedLockKmh: 12,
+  speedLockDurationMs: 15_000,
+};
+
+/**
+ * Client-side GPS filter pipeline:
+ * drop poor accuracy, average the last N good readings, ignore tiny movement,
+ * and rate-limit sends with a pending flush.
+ */
+export class GpsFilterPipeline {
+  private readonly opts: GpsFilterOptions;
+  private readonly window: Array<{ lat: number; lon: number }> = [];
+  private lastSent: { lat: number; lon: number; tsMs: number } | null = null;
+  private pending: { lat: number; lon: number; tsMs: number } | null = null;
+
+  constructor(options: Partial<GpsFilterOptions> = {}) {
+    this.opts = { ...DEFAULT_GPS_FILTER_OPTIONS, ...options };
+  }
+
+  public reset(): void {
+    this.window.length = 0;
+    this.lastSent = null;
+    this.pending = null;
+  }
+
+  public configure(options: Partial<GpsFilterOptions>): void {
+    Object.assign(this.opts, options);
+  }
+
+  public ingest(reading: GpsReading): GpsFilterResult {
+    if (!Number.isFinite(reading.accuracy) || reading.accuracy > this.opts.maxAccuracyM) {
+      return { accepted: false, reason: 'accuracy', sendNow: false };
+    }
+
+    this.window.push({ lat: reading.lat, lon: reading.lon });
+    while (this.window.length > Math.max(1, this.opts.avgWindow)) this.window.shift();
+
+    let sumLat = 0;
+    let sumLon = 0;
+    for (const p of this.window) {
+      sumLat += p.lat;
+      sumLon += p.lon;
+    }
+    const avgLat = sumLat / this.window.length;
+    const avgLon = sumLon / this.window.length;
+
+    if (this.lastSent) {
+      const movedM = haversineDistanceM(
+        this.lastSent.lat,
+        this.lastSent.lon,
+        reading.lat,
+        reading.lon
+      );
+      if (movedM < this.opts.minMoveM) {
+        return { accepted: false, reason: 'min_move', sendNow: false };
+      }
+      if (reading.tsMs - this.lastSent.tsMs < this.opts.sendIntervalMs) {
+        this.pending = { lat: avgLat, lon: avgLon, tsMs: reading.tsMs };
+        return { accepted: false, reason: 'rate_limit', sendNow: false };
+      }
+    }
+
+    this.lastSent = { lat: avgLat, lon: avgLon, tsMs: reading.tsMs };
+    this.pending = null;
+    return { accepted: true, sendNow: true, lat: avgLat, lon: avgLon, tsMs: reading.tsMs };
+  }
+
+  public flushPending(nowMs: number): GpsFilterResult | null {
+    if (!this.pending) return null;
+    if (this.lastSent && nowMs - this.lastSent.tsMs < this.opts.sendIntervalMs) return null;
+    const p = this.pending;
+    this.pending = null;
+    this.lastSent = { lat: p.lat, lon: p.lon, tsMs: nowMs };
+    return { accepted: true, sendNow: true, lat: p.lat, lon: p.lon, tsMs: nowMs };
+  }
+}
+
+/**
+ * Tracks sustained speed above the threshold for the duration required to
+ * trigger a speed lock. A single GPS jump does not immediately lock.
+ */
+export class SpeedLockTracker {
+  private thresholdKmh: number;
+  private durationMs: number;
+  private prev: { lat: number; lon: number; tsMs: number } | null = null;
+  private speedingSinceMs: number | null = null;
+  private locked = false;
+
+  constructor(thresholdKmh = 12, durationMs = 15_000) {
+    this.thresholdKmh = thresholdKmh;
+    this.durationMs = durationMs;
+  }
+
+  public configure(thresholdKmh: number, durationMs = this.durationMs): void {
+    this.thresholdKmh = thresholdKmh;
+    this.durationMs = durationMs;
+  }
+
+  public recordPosition(lat: number, lon: number, tsMs: number): { speedKmh: number; locked: boolean } {
+    if (!this.prev) {
+      this.prev = { lat, lon, tsMs };
+      return { speedKmh: 0, locked: this.locked };
+    }
+    const dtMs = tsMs - this.prev.tsMs;
+    if (dtMs <= 0) {
+      this.prev = { lat, lon, tsMs };
+      return { speedKmh: 0, locked: this.locked };
+    }
+    const distM = haversineDistanceM(this.prev.lat, this.prev.lon, lat, lon);
+    const speedKmh = (distM / (dtMs / 1000)) * 3.6;
+    this.prev = { lat, lon, tsMs };
+
+    if (speedKmh > this.thresholdKmh) {
+      if (this.speedingSinceMs === null) {
+        this.speedingSinceMs = tsMs;
+      } else if (tsMs - this.speedingSinceMs >= this.durationMs) {
+        this.locked = true;
+      }
+    } else {
+      this.speedingSinceMs = null;
+      this.locked = false;
+    }
+    return { speedKmh, locked: this.locked };
+  }
+
+  public recordStill(): { speedKmh: number; locked: boolean } {
+    this.prev = null;
+    this.speedingSinceMs = null;
+    this.locked = false;
+    return { speedKmh: 0, locked: false };
+  }
+
+  public isLocked(): boolean {
+    return this.locked;
+  }
+}
+
+export interface OutOfBoundsInfo {
+  outOfBounds: boolean;
+  leftDirection: string | null;
+  returnDirection: string | null;
+  message: string;
+}
+
+const OPPOSITE_DIRECTION: Record<string, string> = {
+  North: 'South',
+  South: 'North',
+  East: 'West',
+  West: 'East',
+};
+
+function oppositeDirection(dir: string | null): string | null {
+  if (!dir) return null;
+  return dir
+    .split('-')
+    .map((part) => OPPOSITE_DIRECTION[part] ?? part)
+    .join('-');
+}
+
+/** Explicit out-of-bounds reporting (never silently clamp). */
+export function getOutOfBoundsInfo(row: number, col: number, height: number, width: number): OutOfBoundsInfo {
+  const vertical = row < 0 ? 'North' : row >= height ? 'South' : null;
+  const horizontal = col < 0 ? 'West' : col >= width ? 'East' : null;
+  if (!vertical && !horizontal) {
+    return { outOfBounds: false, leftDirection: null, returnDirection: null, message: '' };
+  }
+  const leftDirection =
+    vertical && horizontal ? `${vertical}-${horizontal}` : (vertical ?? horizontal);
+  const returnDirection = oppositeDirection(leftDirection);
+  return {
+    outOfBounds: true,
+    leftDirection,
+    returnDirection,
+    message: `You left the play area (${leftDirection}). Head ${returnDirection} to return.`,
+  };
+}
+
+export interface WakeLockSentinelLike {
+  release(): Promise<void>;
+}
+
+/**
+ * Keeps the screen awake while needed, re-acquires after visibility changes,
+ * and tolerates unsupported/rejecting Wake Lock APIs.
+ */
+export class WakeLockController {
+  private readonly requestFn: () => Promise<WakeLockSentinelLike | null | undefined>;
+  private sentinel: WakeLockSentinelLike | null = null;
+  private needed = false;
+  private visible: boolean;
+
+  constructor(
+    requestFn: () => Promise<WakeLockSentinelLike | null | undefined>,
+    isVisibleFn: () => boolean = () => true
+  ) {
+    this.requestFn = requestFn;
+    this.visible = isVisibleFn();
+  }
+
+  private async acquire(): Promise<void> {
+    if (!this.needed || !this.visible || this.sentinel) return;
+    try {
+      const requested = await this.requestFn();
+      if (!requested) return;
+      if (!this.needed || !this.visible) {
+        try {
+          await requested.release();
+        } catch {
+          // Ignore release errors
+        }
+        return;
+      }
+      if (this.sentinel) {
+        try {
+          await requested.release();
+        } catch {
+          // Ignore duplicate release errors
+        }
+        return;
+      }
+      this.sentinel = requested;
+    } catch {
+      this.sentinel = null;
+    }
+  }
+
+  private async release(): Promise<void> {
+    const current = this.sentinel;
+    this.sentinel = null;
+    if (!current) return;
+    try {
+      await current.release();
+    } catch {
+      // Ignore release errors
+    }
+  }
+
+  public async setNeeded(needed: boolean): Promise<void> {
+    this.needed = needed;
+    if (needed) await this.acquire();
+    else await this.release();
+  }
+
+  public async handleVisibilityChange(visible: boolean): Promise<void> {
+    this.visible = visible;
+    if (!visible) {
+      // Browsers release the wake lock automatically when hidden.
+      this.sentinel = null;
+      return;
+    }
+    if (this.needed) await this.acquire();
+  }
+
+  public markReleased(): void {
+    this.sentinel = null;
+  }
+
+  public isActive(): boolean {
+    return this.sentinel !== null;
+  }
+}
+
 /** Rasterize true-north clockwise compass bearing (0=N, 90=E) to 4 map directions with hysteresis. */
 export function compassDegToMapDirection(
   compassDeg: number,

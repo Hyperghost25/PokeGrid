@@ -1,12 +1,17 @@
 import type { GameState } from '../core/gameState.ts';
+import { EVENT_CODE_STORAGE_KEY } from '../core/playerHud.ts';
 import { localStorageAdapter, type StorageAdapter } from '../storage/browserStorage.ts';
 import type { TrainerProfile } from '../trainerProfile.ts';
 import type { Direction } from '../types.ts';
 import {
   RECONNECT_BACKOFF_MS,
+  type ClientPvpAction,
   type EventConfig,
   type GymLossHint,
   type GymTeamMember,
+  type LeagueMyState,
+  type LeaguePublicSnapshot,
+  type LeagueTeamPick,
   type NearbyPlayer,
   type PublicPlayerRecord,
   type ServerMessage,
@@ -43,19 +48,49 @@ export interface RemotePlayerState {
   row: number;
   col: number;
   facing: Direction;
+  busy?: boolean;
 }
 
 export interface MpClientCallbacks {
   onConnectedChange: (online: boolean, count: number) => void;
-  onAuthOk?: (record: PublicPlayerRecord) => void;
+  onAuthOk?: (
+    record: PublicPlayerRecord,
+    activeMatchId: string | null,
+    meta?: {
+      eventReleased: boolean;
+      eventPaused: boolean;
+      eventPauseReason: string | null;
+      playerEventCode?: string;
+    }
+  ) => void;
+  onTutorialUpdate?: (msg: Extract<ServerMessage, { type: 'tutorial_update' }>) => void;
+  onConfigUpdate?: (msg: Extract<ServerMessage, { type: 'config_update' }>) => void;
+  onCooldownsUpdate?: (cooldowns: Record<string, number>) => void;
+  onBadgeRevoked?: (msg: Extract<ServerMessage, { type: 'badge_revoked' }>) => void;
   onSaveOk?: (version: number) => void;
   onSaveConflict?: (version: number, state: GameState | null) => void;
   onSaveRejected?: (message: string) => void;
   onAuthFailed?: (message: string) => void;
   onStateSync: (state: GameState, message?: string) => void;
   onPositionCorrected: (row: number, col: number, facing: Direction) => void;
+  onPositionUpdate?: (msg: {
+    row: number;
+    col: number;
+    facing?: Direction;
+    speedLocked: boolean;
+    outOfBounds: boolean;
+    outOfBoundsDirection?: string | null;
+    returnDirection?: string | null;
+    warning?: string;
+  }) => void;
+  onModeUpdate?: (mode: 'manual' | 'gps', expiresAt: number | null) => void;
   onRemotePlayersChanged: (players: RemotePlayerState[]) => void;
-  onPvpInvite: (fromName: string, challengeId: string) => void;
+  onPvpInvite: (fromName: string, challengeId: string, expiresAt?: number) => void;
+  onPvpTeamSelect?: (msg: Extract<ServerMessage, { type: 'pvp_team_select' }>) => void;
+  onPvpMatchStart?: (msg: Extract<ServerMessage, { type: 'match_start' }>) => void;
+  onPvpTurnResult?: (msg: Extract<ServerMessage, { type: 'turn_result' }>) => void;
+  onPvpSwitchUpdate?: (msg: Extract<ServerMessage, { type: 'pvp_switch_update' }>) => void;
+  onPvpState?: (msg: Extract<ServerMessage, { type: 'pvp_state' }>) => void;
   onRuleError: (message: string) => void;
   onConfig?: (config: EventConfig, serverNow: number) => void;
   onGymTicket?: (ticket: {
@@ -82,6 +117,11 @@ export interface MpClientCallbacks {
     hint: GymLossHint;
   }) => void;
   onGymError?: (code: string, message: string) => void;
+  onLeagueUpdate?: (msg: {
+    bracket: LeaguePublicSnapshot;
+    myMatch: LeagueMyState;
+    roundEndsAt: number | null;
+  }) => void;
 }
 
 export function resolveDefaultWsUrl(
@@ -178,6 +218,14 @@ export async function joinWithCode(
   }
   if (res.ok && data.ok && data.playerId && data.token) {
     saveAuth({ playerId: data.playerId, token: data.token }, storage);
+    const normalizedCode = eventCode.trim().toUpperCase();
+    if (normalizedCode) {
+      try {
+        storage.setItem(EVENT_CODE_STORAGE_KEY, normalizedCode);
+      } catch {
+        // Ignore storage write error
+      }
+    }
     return data;
   }
   return {
@@ -200,6 +248,7 @@ function nearbyToRemote(p: NearbyPlayer): RemotePlayerState {
     row: p.row,
     col: p.col,
     facing: p.facing,
+    busy: Boolean(p.busy),
   };
 }
 
@@ -215,6 +264,7 @@ export class MultiplayerClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private visibilityHandler: (() => void) | null = null;
   private serverOffsetMs = 0;
+  private eventCode: string | null = null;
   private config: EventConfig | null = null;
   private record: PublicPlayerRecord | null = null;
   private readonly remotePlayers = new Map<string, RemotePlayerState>();
@@ -224,6 +274,15 @@ export class MultiplayerClient {
     const resolved = auth ?? loadAuth();
     this.playerId = resolved?.playerId ?? '';
     this.token = resolved?.token ?? '';
+    try {
+      this.eventCode = localStorageAdapter.getItem(EVENT_CODE_STORAGE_KEY) || null;
+    } catch {
+      this.eventCode = null;
+    }
+  }
+
+  public getEventCode(): string | null {
+    return this.eventCode;
   }
 
   public setCredentials(creds: AuthCredentials): void {
@@ -363,12 +422,26 @@ export class MultiplayerClient {
         if (typeof msg.serverNow === 'number') {
           this.serverOffsetMs = msg.serverNow - Date.now();
         }
+        if (typeof msg.playerEventCode === 'string' && msg.playerEventCode.length > 0) {
+          this.eventCode = msg.playerEventCode;
+          try {
+            localStorageAdapter.setItem(EVENT_CODE_STORAGE_KEY, msg.playerEventCode);
+          } catch {
+            // Ignore storage write error
+          }
+        }
         this.callbacks.onConfig?.(msg.config, msg.serverNow);
         if (this.callbacks.onAuthOk) {
-          this.callbacks.onAuthOk(msg.record);
+          this.callbacks.onAuthOk(msg.record, msg.activeMatchId ?? null, {
+            eventReleased: Boolean(msg.eventReleased),
+            eventPaused: Boolean(msg.eventPaused),
+            eventPauseReason: msg.eventPauseReason ?? null,
+            ...(this.eventCode ? { playerEventCode: this.eventCode } : {}),
+          });
         } else if (msg.record.state) {
           this.callbacks.onStateSync(msg.record.state);
         }
+        this.callbacks.onModeUpdate?.(msg.record.mode, msg.record.modeExpiresAt ?? null);
         this.callbacks.onPositionCorrected(
           msg.record.pos.row,
           msg.record.pos.col,
@@ -377,6 +450,21 @@ export class MultiplayerClient {
         this.callbacks.onConnectedChange(true, this.remotePlayers.size + 1);
         break;
       }
+      case 'position_update':
+        this.callbacks.onPositionUpdate?.({
+          row: msg.row,
+          col: msg.col,
+          facing: msg.facing,
+          speedLocked: msg.speedLocked,
+          outOfBounds: msg.outOfBounds,
+          outOfBoundsDirection: msg.outOfBoundsDirection,
+          returnDirection: msg.returnDirection,
+          warning: msg.warning,
+        });
+        break;
+      case 'mode_update':
+        this.callbacks.onModeUpdate?.(msg.mode, msg.expiresAt ?? null);
+        break;
       case 'save_ok':
         this.callbacks.onSaveOk?.(msg.version);
         break;
@@ -399,7 +487,22 @@ export class MultiplayerClient {
         break;
       }
       case 'pvp_invite':
-        this.callbacks.onPvpInvite(msg.fromName, msg.challengeId);
+        this.callbacks.onPvpInvite(msg.fromName, msg.challengeId, msg.expiresAt);
+        break;
+      case 'pvp_team_select':
+        this.callbacks.onPvpTeamSelect?.(msg);
+        break;
+      case 'match_start':
+        this.callbacks.onPvpMatchStart?.(msg);
+        break;
+      case 'turn_result':
+        this.callbacks.onPvpTurnResult?.(msg);
+        break;
+      case 'pvp_switch_update':
+        this.callbacks.onPvpSwitchUpdate?.(msg);
+        break;
+      case 'pvp_state':
+        this.callbacks.onPvpState?.(msg);
         break;
       case 'gym_ticket':
         this.callbacks.onGymTicket?.({
@@ -431,6 +534,26 @@ export class MultiplayerClient {
           cooldownUntil: msg.cooldownUntil,
           hint: msg.hint,
         });
+        break;
+      case 'league_update':
+        this.callbacks.onLeagueUpdate?.({
+          bracket: msg.bracket,
+          myMatch: msg.myMatch,
+          roundEndsAt: msg.roundEndsAt,
+        });
+        break;
+      case 'tutorial_update':
+        this.callbacks.onTutorialUpdate?.(msg);
+        break;
+      case 'config_update':
+        this.config = msg.config;
+        this.callbacks.onConfigUpdate?.(msg);
+        break;
+      case 'cooldowns_update':
+        this.callbacks.onCooldownsUpdate?.(msg.cooldowns);
+        break;
+      case 'badge_revoked':
+        this.callbacks.onBadgeRevoked?.(msg);
         break;
       case 'notice':
         this.callbacks.onRuleError(msg.text);
@@ -471,6 +594,10 @@ export class MultiplayerClient {
     this.sendWs({ type: 'step', row, col, facing });
   }
 
+  public sendPosition(lat: number, lon: number, accuracy: number): void {
+    this.sendWs({ type: 'position', lat, lon, accuracy });
+  }
+
   public sendProfileUpdate(_profile: TrainerProfile): void {
     // Saved via commitSave() in GameHud.
   }
@@ -483,12 +610,48 @@ export class MultiplayerClient {
     this.sendWs({ type: 'pvp_challenge', targetPlayerId });
   }
 
+  public sendPvpReply(challengeId: string, accept: boolean): void {
+    this.sendWs({ type: 'pvp_reply', challengeId, accept });
+  }
+
+  public sendPvpTeam(matchId: string, partyIdx: number[]): void {
+    this.sendWs({ type: 'pvp_team', matchId, partyIdx });
+  }
+
+  public sendPvpAction(matchId: string, turn: number, action: ClientPvpAction): void {
+    this.sendWs({ type: 'pvp_action', matchId, turn, action });
+  }
+
+  public sendPvpSwitch(matchId: string, partyIdx: number): void {
+    this.sendWs({ type: 'pvp_switch', matchId, partyIdx });
+  }
+
   public sendGymEnter(code: string): void {
     this.sendWs({ type: 'gym_enter', code: code.trim().toUpperCase() });
   }
 
   public sendGymResult(ticketId: string, won: boolean): void {
     this.sendWs({ type: 'gym_result', ticketId, won });
+  }
+
+  public sendLeagueCheckin(code: string): void {
+    this.sendWs({ type: 'league_checkin', code: code.trim().toUpperCase() });
+  }
+
+  public sendLeagueTeam(picks: LeagueTeamPick[]): void {
+    this.sendWs({ type: 'league_team', picks });
+  }
+
+  public sendTutorialAction(
+    action:
+      | 'pick_starter'
+      | 'complete_walk'
+      | 'complete_catch'
+      | 'complete_trainer'
+      | 'agree_safety'
+      | 'ack_release'
+  ): void {
+    this.sendWs({ type: 'tutorial_action', action });
   }
 
   public disconnect(): void {

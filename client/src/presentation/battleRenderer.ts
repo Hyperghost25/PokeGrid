@@ -20,12 +20,17 @@ import {
 } from './battleAnimRunner.ts';
 import { BattleTimelinePlayer, ballBounceHeight, ballWobbleAngleDeg } from './battleTimeline.ts';
 import { battleHpBarClass, hpPercent } from './hudFormat.ts';
-import { battleBottomHtml, moveInfoHtml } from './hudTemplates.ts';
+import { battleBottomHtml, moveInfoHtml, type PvpBottomView } from './hudTemplates.ts';
 
 export interface BattleUiCallbacks {
   onCommand: (cmd: 'fight' | 'bag' | 'party' | 'run' | 'back') => void;
   onMoveClick: (idx: number) => void;
   onMoveHover: (idx: number) => void;
+  onPvpSwitchClick?: (partyIdx: number) => void;
+  onPvpModeChange?: (mode: 'moves' | 'switch') => void;
+  onPvpForfeitRequest?: () => void;
+  onPvpForfeitConfirm?: () => void;
+  onPvpForfeitCancel?: () => void;
 }
 
 const ARCHETYPE_SFX: Record<MoveAnimArchetype, SoundEffectId> = {
@@ -244,7 +249,8 @@ export class BattleStageRenderer {
     message: string,
     moves: MonMoveSlot[],
     leadName: string,
-    selectedMoveIdx = this.selectedMoveIdx
+    selectedMoveIdx = this.selectedMoveIdx,
+    pvp?: PvpBottomView
   ): void {
     this.selectedMoveIdx = selectedMoveIdx;
     if (!this.bottomWrapEl) return;
@@ -254,6 +260,7 @@ export class BattleStageRenderer {
       moves,
       selectedMoveIdx,
       leadName,
+      pvp,
     });
 
     this.bottomWrapEl.querySelectorAll<HTMLButtonElement>('[data-cmd]').forEach((btn) => {
@@ -281,6 +288,40 @@ export class BattleStageRenderer {
         this.callbacks.onMoveClick(idx);
       });
     });
+
+    this.bottomWrapEl.querySelectorAll<HTMLButtonElement>('[data-pvp-switch]').forEach((btn) => {
+      const idx = Number(btn.dataset.pvpSwitch);
+      btn.addEventListener('click', () => {
+        this.sound.playSfx('ui_confirm');
+        this.callbacks.onPvpSwitchClick?.(idx);
+      });
+    });
+
+    this.bottomWrapEl.querySelectorAll<HTMLButtonElement>('[data-pvp-mode]').forEach((btn) => {
+      const nextMode = btn.dataset.pvpMode as 'moves' | 'switch';
+      btn.addEventListener('click', () => {
+        this.sound.playSfx('ui_cursor');
+        this.callbacks.onPvpModeChange?.(nextMode);
+      });
+    });
+
+    this.bottomWrapEl.querySelector('[data-pvp-forfeit-req]')?.addEventListener('click', () => {
+      this.sound.playSfx('ui_cancel');
+      this.callbacks.onPvpForfeitRequest?.();
+    });
+    this.bottomWrapEl.querySelector('[data-pvp-forfeit-confirm]')?.addEventListener('click', () => {
+      this.sound.playSfx('ui_confirm');
+      this.callbacks.onPvpForfeitConfirm?.();
+    });
+    this.bottomWrapEl.querySelector('[data-pvp-forfeit-cancel]')?.addEventListener('click', () => {
+      this.sound.playSfx('ui_cancel');
+      this.callbacks.onPvpForfeitCancel?.();
+    });
+  }
+
+  public updatePvpCountdown(sec: number): void {
+    const el = this.bottomWrapEl?.querySelector('.pg-pvp-timer');
+    if (el) el.textContent = `${Math.max(0, Math.ceil(sec))}s`;
   }
 
   public setMessage(text: string): void {

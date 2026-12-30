@@ -275,9 +275,11 @@ export function findNearestWalkable(targetR: number, targetC: number, world: Wor
   const cr = Math.max(0, Math.min(world.height - 1, Math.round(targetR)));
   const cc = Math.max(0, Math.min(world.width - 1, Math.round(targetC)));
   if (world.collision[cr * world.width + cc] === 0) return [cr, cc];
-  for (let rad = 1; rad <= 12; rad++) {
+  const maxRad = Math.max(world.width, world.height);
+  for (let rad = 1; rad <= maxRad; rad++) {
     for (let dr = -rad; dr <= rad; dr++) {
       for (let dc = -rad; dc <= rad; dc++) {
+        if (Math.max(Math.abs(dr), Math.abs(dc)) !== rad) continue;
         const nr = cr + dr;
         const nc = cc + dc;
         if (nr >= 0 && nr < world.height && nc >= 0 && nc < world.width) {
@@ -287,6 +289,152 @@ export function findNearestWalkable(targetR: number, targetC: number, world: Wor
     }
   }
   return world.playerStart;
+}
+
+export interface PathPoint {
+  row: number;
+  col: number;
+}
+
+/**
+ * A* pathfinding on the tile grid. Returns the tile sequence from start
+ * (exclusive) to goal (inclusive), or [] when unreachable/invalid.
+ */
+export function findAStarPath(
+  startR: number,
+  startC: number,
+  goalR: number,
+  goalC: number,
+  world: WorldData
+): PathPoint[] {
+  if (goalR < 0 || goalR >= world.height || goalC < 0 || goalC >= world.width) return [];
+  if (startR < 0 || startR >= world.height || startC < 0 || startC >= world.width) return [];
+  if (world.collision[goalR * world.width + goalC] !== 0) return [];
+  if (startR === goalR && startC === goalC) return [];
+
+  const total = world.width * world.height;
+  const startIdx = startR * world.width + startC;
+  const goalIdx = goalR * world.width + goalC;
+  const gScore = new Float64Array(total);
+  gScore.fill(Infinity);
+  const cameFrom = new Int32Array(total);
+  cameFrom.fill(-1);
+  const closed = new Uint8Array(total);
+
+  interface HeapNode {
+    idx: number;
+    f: number;
+  }
+  const heap: HeapNode[] = [];
+  const push = (node: HeapNode) => {
+    heap.push(node);
+    let i = heap.length - 1;
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (heap[parent].f <= heap[i].f) break;
+      [heap[parent], heap[i]] = [heap[i], heap[parent]];
+      i = parent;
+    }
+  };
+  const pop = (): HeapNode | undefined => {
+    if (heap.length === 0) return undefined;
+    const top = heap[0];
+    const last = heap.pop()!;
+    if (heap.length > 0) {
+      heap[0] = last;
+      let i = 0;
+      for (;;) {
+        const l = i * 2 + 1;
+        const r = l + 1;
+        let smallest = i;
+        if (l < heap.length && heap[l].f < heap[smallest].f) smallest = l;
+        if (r < heap.length && heap[r].f < heap[smallest].f) smallest = r;
+        if (smallest === i) break;
+        [heap[smallest], heap[i]] = [heap[i], heap[smallest]];
+        i = smallest;
+      }
+    }
+    return top;
+  };
+
+  const heuristic = (idx: number): number => {
+    const r = Math.floor(idx / world.width);
+    const c = idx % world.width;
+    return Math.abs(r - goalR) + Math.abs(c - goalC);
+  };
+
+  const dirs: Array<[number, number]> = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ];
+
+  gScore[startIdx] = 0;
+  push({ idx: startIdx, f: heuristic(startIdx) });
+
+  while (heap.length > 0) {
+    const current = pop()!;
+    if (closed[current.idx]) continue;
+    if (current.idx === goalIdx) break;
+    closed[current.idx] = 1;
+    const cr = Math.floor(current.idx / world.width);
+    const cc = current.idx % world.width;
+    for (const [dr, dc] of dirs) {
+      const nr = cr + dr;
+      const nc = cc + dc;
+      if (nr < 0 || nr >= world.height || nc < 0 || nc >= world.width) continue;
+      const nIdx = nr * world.width + nc;
+      if (closed[nIdx] || world.collision[nIdx] !== 0) continue;
+      const tentative = gScore[current.idx] + 1;
+      if (tentative < gScore[nIdx]) {
+        gScore[nIdx] = tentative;
+        cameFrom[nIdx] = current.idx;
+        push({ idx: nIdx, f: tentative + heuristic(nIdx) });
+      }
+    }
+  }
+
+  if (cameFrom[goalIdx] === -1) return [];
+  const path: PathPoint[] = [];
+  let trace = goalIdx;
+  while (trace !== startIdx) {
+    path.push({ row: Math.floor(trace / world.width), col: trace % world.width });
+    trace = cameFrom[trace];
+    if (trace === -1) return [];
+  }
+  path.reverse();
+  return path;
+}
+
+export type GpsArrivalAction =
+  | { kind: 'stay'; path: PathPoint[]; distTiles: number }
+  | { kind: 'walk'; path: PathPoint[]; distTiles: number; row: number; col: number }
+  | { kind: 'jump'; path: PathPoint[]; distTiles: number; row: number; col: number };
+
+/** Decide whether a GPS arrival should stay, walk (A*), or fade+jump (>maxWalkTiles). */
+export function getGpsArrivalAction(
+  fromRow: number,
+  fromCol: number,
+  toRow: number,
+  toCol: number,
+  world: WorldData,
+  maxWalkTiles = 15
+): GpsArrivalAction {
+  const distTiles = Math.hypot(toRow - fromRow, toCol - fromCol);
+  if (Math.round(fromRow) === Math.round(toRow) && Math.round(fromCol) === Math.round(toCol)) {
+    return { kind: 'stay', path: [], distTiles: 0 };
+  }
+  if (distTiles > maxWalkTiles) {
+    return { kind: 'jump', path: [], distTiles, row: toRow, col: toCol };
+  }
+  return {
+    kind: 'walk',
+    path: findAStarPath(fromRow, fromCol, toRow, toCol, world),
+    distTiles,
+    row: toRow,
+    col: toCol,
+  };
 }
 
 export function findAdjacentNpc(row: number, col: number, npcAt: Map<string, NpcSpec>): NpcSpec | null {

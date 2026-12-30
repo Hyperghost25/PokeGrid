@@ -1,0 +1,40 @@
+# PokeGrid Production Reverse Proxy (Caddy v2)
+#
+# Phone GPS and camera QR scanning require trusted HTTPS (never self-signed certs for players).
+# Replace `play.example.edu` with your real domain pointed at this server's public IP.
+# Caddy automatically obtains and renews Let's Encrypt TLS certificates on ports 80/443.
+
+play.example.edu {
+	# Compress text responses when not already encoded by the Node server
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		# Allow camera QR scanning and GPS on this origin only
+		Permissions-Policy "geolocation=(self), camera=(self)"
+	}
+
+	# League live SSE stream — disable buffering so updates arrive immediately
+	handle /api/league/stream {
+		reverse_proxy 127.0.0.1:5177 {
+			flush_interval -1
+		}
+	}
+
+	# WebSocket upgrades (/ws) — Caddy v2 proxies Upgrade/Connection headers automatically
+	handle /ws {
+		reverse_proxy 127.0.0.1:5177 {
+			header_up Host {host}
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	# Static assets, WASM, API, and SPA routes
+	handle {
+		reverse_proxy 127.0.0.1:5177 {
+			header_up Host {host}
+			header_up X-Real-IP {remote_host}
+		}
+	}
+}

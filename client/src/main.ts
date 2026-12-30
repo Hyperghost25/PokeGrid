@@ -1,16 +1,32 @@
 import './style.css';
 import * as THREE from 'three';
-import { AdminEditor } from './adminEditor';
+import { preloadEventAssets, registerServiceWorker, type PreloadProgress } from './assetPreloader';
 import { FireRedEngine, type FireRedDatabase } from './engine/fireredEngine';
 import { GameHud } from './gameHud';
-import { compassDegToMapDirection, latLonToGrid, movementDeltaToDirection } from './gps';
+import {
+  GpsFilterPipeline,
+  SpeedLockTracker,
+  WakeLockController,
+  movementDeltaToDirection,
+} from './gps';
 import { IntroScreen } from './introScreen';
+import { mountLeagueAdmin, mountLeagueProjector } from './leagueProjector';
+import {
+  INTRO_SEEN_KEY,
+  SAFETY_RULES,
+  TUTORIAL_STEP,
+  formatRuleCardText,
+  getInitialOnboardingParams,
+  isInsideTutorialArea,
+} from './core/onboarding';
 import { OnboardingScreen, type OnboardingMode } from './onboardingScreen';
+import { mountOrganiserDashboard, mountOrganiserPrint, mountOrganiserWorldEditor } from './organiserPage';
 import { PlayerController } from './player';
 import { SpriteBaker } from './spriteBaker';
 import { MultiplayerClient, detectInAppBrowser, joinWithCode, loadAuth, type RemotePlayerState } from './net/mpClient';
 import { loadAllAssetTextures } from './textures';
 import { loadTrainerProfile, saveTrainerProfile, type TrainerProfile } from './trainerProfile';
+import { BattleOutcome, resolveSpeciesId } from './wasm/fireredWasmClient';
 import {
   type BuildingSpec,
   type Direction,
@@ -19,13 +35,11 @@ import {
   type WorldData,
 } from './types';
 import {
-  DIR_ANGLE,
-  DIR_SHORT,
   doorKey,
   findAdjacentNpc,
   findAdjacentSign,
-  findNearestWalkable,
   findWalkablePath,
+  getGpsArrivalAction,
   screenDirToGridDir,
   SEM_LABELS,
   spawnCampusNpcs,
@@ -36,11 +50,41 @@ import {
   getTotalCatchBalls,
   isOnOrAdjacentToGrass,
 } from './core/encounters';
+import {
+  RESYNC_FLAG_KEY,
+  formatActionableError,
+  formatCutoffCountdown,
+  formatGpsQuality,
+} from './core/playerHud';
+import { localStorageAdapter } from './storage/browserStorage';
 import { buildWorldScene } from './worldBuilder';
 
 async function bootstrap(): Promise<void> {
   const app = document.getElementById('app');
   if (!app) throw new Error('Missing #app root');
+
+  const pathName = window.location.pathname;
+  if (/^\/league\/?$/.test(pathName)) {
+    mountLeagueProjector(app);
+    return;
+  }
+  if (/^\/league\/admin\/?$/.test(pathName)) {
+    mountLeagueAdmin(app);
+    return;
+  }
+  if (/^\/organiser\/print\/?$/.test(pathName)) {
+    mountOrganiserPrint(app);
+    return;
+  }
+  if (/^\/organiser\/world\/?$/.test(pathName)) {
+    mountOrganiserWorldEditor(app);
+    return;
+  }
+  if (/^\/organiser\/?$/.test(pathName)) {
+    mountOrganiserDashboard(app);
+    return;
+  }
+  void registerServiceWorker();
 
   const [res, dbRes, { textures, rawImages }] = await Promise.all([
     fetch('/world.json'),
@@ -108,37 +152,33 @@ async function bootstrap(): Promise<void> {
   };
   rebuildInteractiveIndexes();
 
-  // UI Overlay (Compact Mobile-Ready Top Controls beneath FireRed Zone Banner)
-  const isCompactViewport = window.innerWidth < 680;
-  const hud = document.createElement('div');
-  hud.className = 'hud-top';
+  // Always-visible, sunlight-readable outdoor status HUD (Spec 11)
+  const hud = document.createElement('header');
+  hud.id = 'pg-outdoor-hud';
+  hud.className = 'pg-outdoor-hud';
+  hud.setAttribute('aria-label', 'Event status');
   hud.innerHTML = `
-    <div class="panel compact-tools">
-      <div class="panel-summary-row">
-        <button id="btn-gps" class="btn">GPS: Off</button>
-        <button id="btn-gyro" class="btn">Gyro: Off</button>
-        <button id="btn-tools-toggle" class="btn">${isCompactViewport ? '⚙ Tools ▾' : '⚙ Tools ▴'}</button>
+    <div class="pg-status-strip">
+      <div class="pg-status-pills">
+        <span id="pg-badges-badge" class="pg-hud-pill badges">0/4 Badges</span>
+        <span id="pg-cutoff-badge" class="pg-hud-pill cutoff">--:--</span>
         <span id="mp-status-badge" class="mp-status-badge offline" aria-live="polite">Offline</span>
-        <span id="zone-pill" style="display:none;">Street</span>
-        <span id="coords-line" style="display:none;">Grid (0, 0)</span>
+        <span id="pg-gps-badge" class="pg-hud-pill gps manual">Manual</span>
       </div>
-      <div id="tools-drawer" class="controls-row ${isCompactViewport ? 'collapsed' : ''}">
-        <button id="btn-view" class="btn">View: 2.5D</button>
-        <button id="btn-orient" class="btn">Orient: Fixed</button>
-        <button id="btn-rot-l" class="btn" title="Rotate World Left (Q)">⟲</button>
-        <button id="btn-rot-r" class="btn" title="Rotate World Right (R)">⟳</button>
-        <button id="btn-center" class="btn">Spawn</button>
-        <button id="btn-pokecenter" class="btn">PokéCenter</button>
-        <button id="btn-battle-test" class="btn">Wild Battle</button>
-        <button id="btn-admin" class="btn">Admin Editor</button>
-      </div>
+      <button type="button" id="fr-btn-help" class="pg-help-chip" aria-label="Help">? Help</button>
     </div>
+    <button type="button" id="pg-next-step" class="pg-next-step" aria-live="polite">
+      <span id="pg-next-step-tag" class="pg-next-step-tag">NEXT</span>
+      <span id="pg-next-step-arrow" class="pg-next-step-arrow" aria-hidden="true">↑</span>
+      <span id="pg-next-step-text" class="pg-next-step-text">Loading next step...</span>
+    </button>
   `;
   app.appendChild(hud);
 
   const encounterBanner = document.createElement('button');
+  encounterBanner.type = 'button';
   encounterBanner.className = 'encounter-banner';
-  encounterBanner.textContent = 'Something is here!';
+  encounterBanner.textContent = 'Something is here! Tap to battle';
   app.appendChild(encounterBanner);
 
   const zeroBallsBanner = document.createElement('div');
@@ -152,9 +192,34 @@ async function bootstrap(): Promise<void> {
 
   const toast = document.createElement('div');
   toast.className = 'toast';
+  toast.setAttribute('role', 'status');
+  toast.setAttribute('aria-live', 'polite');
   app.appendChild(toast);
 
+  const speedLockBanner = document.createElement('div');
+  speedLockBanner.className = 'pg-speed-banner';
+  speedLockBanner.textContent = 'Slow down! Encounters and gym entry are paused until you walk.';
+  app.appendChild(speedLockBanner);
+
+  const oobBanner = document.createElement('div');
+  oobBanner.id = 'pg-oob-banner';
+  oobBanner.className = 'pg-oob-banner';
+  oobBanner.setAttribute('role', 'alert');
+  app.appendChild(oobBanner);
+
+  const tutorialBanner = document.createElement('div');
+  tutorialBanner.id = 'pg-tutorial-panel';
+  tutorialBanner.className = 'pg-tutorial-panel';
+  app.appendChild(tutorialBanner);
+
+  const pocketOverlay = document.createElement('div');
+  pocketOverlay.className = 'pg-pocket-overlay';
+  pocketOverlay.innerHTML =
+    '<div class="pg-pocket-card"><strong>Pocket mode</strong><span>Screen dimmed to save power. Tap to wake.</span></div>';
+  app.appendChild(pocketOverlay);
+
   const actionBtn = document.createElement('button');
+  actionBtn.type = 'button';
   actionBtn.className = 'action-btn';
   app.appendChild(actionBtn);
 
@@ -162,40 +227,111 @@ async function bootstrap(): Promise<void> {
   dpad.className = 'dpad';
   dpad.innerHTML = `
     <div class="empty"></div>
-    <button data-dir="up" aria-label="Walk North">▲</button>
+    <button type="button" data-dir="up" aria-label="Walk North">▲</button>
     <div class="empty"></div>
-    <button data-dir="left" aria-label="Walk West">◀</button>
+    <button type="button" data-dir="left" aria-label="Walk West">◀</button>
     <div class="empty"></div>
-    <button data-dir="right" aria-label="Walk East">▶</button>
+    <button type="button" data-dir="right" aria-label="Walk East">▶</button>
     <div class="empty"></div>
-    <button data-dir="down" aria-label="Walk South">▼</button>
+    <button type="button" data-dir="down" aria-label="Walk South">▼</button>
     <div class="empty"></div>
   `;
   app.appendChild(dpad);
 
-  const zonePill = document.getElementById('zone-pill')!;
-  const coordsLine = document.getElementById('coords-line')!;
+  const badgesBadge = document.getElementById('pg-badges-badge')!;
+  const cutoffBadge = document.getElementById('pg-cutoff-badge')!;
   const mpStatusBadge = document.getElementById('mp-status-badge')!;
-  const btnToolsToggle = document.getElementById('btn-tools-toggle')!;
-  const toolsDrawer = document.getElementById('tools-drawer')!;
-  const btnView = document.getElementById('btn-view')!;
-  const btnOrient = document.getElementById('btn-orient')!;
-  const btnRotL = document.getElementById('btn-rot-l')!;
-  const btnRotR = document.getElementById('btn-rot-r')!;
-  const btnGps = document.getElementById('btn-gps')!;
-  const btnGyro = document.getElementById('btn-gyro')!;
-  const btnCenter = document.getElementById('btn-center')!;
-  const btnPokecenter = document.getElementById('btn-pokecenter')!;
-  const btnBattleTest = document.getElementById('btn-battle-test')!;
-  const btnAdmin = document.getElementById('btn-admin')!;
+  const gpsBadge = document.getElementById('pg-gps-badge')!;
+  const btnHelp = document.getElementById('fr-btn-help')!;
+  const nextStepBtn = document.getElementById('pg-next-step')!;
+  const nextStepTagEl = document.getElementById('pg-next-step-tag')!;
+  const nextStepArrowEl = document.getElementById('pg-next-step-arrow')!;
+  const nextStepTextEl = document.getElementById('pg-next-step-text')!;
 
   let toastTimer: number | undefined;
-  const showToast = (msg: string, durationMs = 2600) => {
+  const showToast = (msg: string, durationMs = 2800) => {
     toast.textContent = msg;
     toast.classList.add('visible');
     if (toastTimer !== undefined) window.clearTimeout(toastTimer);
     toastTimer = window.setTimeout(() => toast.classList.remove('visible'), durationMs);
   };
+
+  // Movement / GPS mode state (server controlled: manual or gps)
+  let movementMode: 'manual' | 'gps' = 'manual';
+  let speedLocked = false;
+  let gpsStatus: 'manual' | 'waiting' | 'ok' | 'blocked' = 'manual';
+  let gpsLastAccuracyM: number | null = null;
+  let latestNextStepKind = 'catch';
+  const gpsFilter = new GpsFilterPipeline();
+  const clientSpeedTracker = new SpeedLockTracker();
+  const wakeLock = new WakeLockController(
+    async () => {
+      const nav = navigator as Navigator & {
+        wakeLock?: { request(type: 'screen'): Promise<{ release(): Promise<void> }> };
+      };
+      if (!nav.wakeLock) return null;
+      return nav.wakeLock.request('screen');
+    },
+    () => document.visibilityState === 'visible'
+  );
+  document.addEventListener('visibilitychange', () => {
+    void wakeLock.handleVisibilityChange(document.visibilityState === 'visible');
+  });
+
+  let startGpsWatch: () => void = () => {};
+  let stopGpsWatch: () => void = () => {};
+  let gpsActive = false;
+
+  let updateOutdoorHud: () => void = () => {};
+
+  const setPocketMode = (active: boolean) => {
+    pocketOverlay.classList.toggle('visible', active);
+    void wakeLock.setNeeded(active || gpsActive);
+  };
+
+  pocketOverlay.addEventListener('click', () => setPocketMode(false));
+
+  const applySpeedLocked = (locked: boolean, warning?: string) => {
+    if (locked && !speedLocked) {
+      showToast(warning ?? 'Slow down! Encounters and gym entry are paused until you walk.', 3200);
+    }
+    speedLocked = locked;
+    speedLockBanner.classList.toggle('visible', locked);
+  };
+
+  const applyMovementMode = (mode: 'manual' | 'gps', _expiresAt?: number | null) => {
+    const changed = movementMode !== mode;
+    movementMode = mode;
+    if (mode === 'gps') {
+      heldDirs.length = 0;
+      queuedDir = null;
+      autoPath = [];
+      gpsStatus = 'waiting';
+      startGpsWatch();
+    } else {
+      gpsStatus = 'manual';
+      gpsLastAccuracyM = null;
+      stopGpsWatch();
+    }
+    updateOutdoorHud();
+    if (changed) {
+      showToast(
+        mode === 'gps' ? 'GPS mode is active, so walk outdoors to move.' : 'Manual walking is active for now.',
+        2200
+      );
+    }
+  };
+
+  let handleServerPositionUpdate: (msg: {
+    row: number;
+    col: number;
+    facing?: Direction;
+    speedLocked: boolean;
+    outOfBounds: boolean;
+    outOfBoundsDirection?: string | null;
+    returnDirection?: string | null;
+    warning?: string;
+  }) => void = () => {};
 
   const inAppLabel = detectInAppBrowser(navigator.userAgent);
   const renderInAppWarning = (container: HTMLElement, dismissible: boolean) => {
@@ -229,10 +365,16 @@ async function bootstrap(): Promise<void> {
   let activeIntro: IntroScreen | null = null;
   let activeOnboarding: OnboardingScreen | null = null;
   let joinOverlayEl: HTMLElement | null = null;
-  let pendingIntroOrOnboard: (() => void) | null = null;
+  let tutorialOverlayEl: HTMLElement | null = null;
+  let tutorialStep: number = TUTORIAL_STEP.LEGACY_DONE;
+  let tutorialWalkCount = 0;
+  let isLateJoiner = false;
+  let eventReleased = false;
+  let latestPreload: PreloadProgress = { loaded: 0, total: 1, pct: 0, done: false, swReady: false };
+  let preloadStarted = false;
 
   const isBlockingOverlayOpen = () =>
-    gameHud.isOverlayOpen() || Boolean(joinOverlayEl || activeIntro || activeOnboarding);
+    gameHud.isOverlayOpen() || Boolean(joinOverlayEl || activeIntro || activeOnboarding || tutorialOverlayEl);
 
   const clearQueuedMovement = () => {
     heldDirs.length = 0;
@@ -240,55 +382,230 @@ async function bootstrap(): Promise<void> {
     autoPath = [];
   };
 
-  const startIntroOrOnboard = () => {
-    if (window.location.hash.includes('admin')) return;
-    const forceOnboard = window.location.search.includes('onboard=1');
-    const shouldOnboard = !activeProfile.hasCompletedOnboarding || forceOnboard;
-    if (!window.location.search.includes('nointro')) {
-      clearQueuedMovement();
-      activeIntro = new IntroScreen(app, engine, () => {
-        activeIntro = null;
-        if (shouldOnboard) {
-          openOnboarding('onboarding');
-        } else {
-          showToast(`Welcome back, ${activeProfile.name}!`, 1800);
+  const startAssetPreload = () => {
+    if (preloadStarted) return;
+    preloadStarted = true;
+    void preloadEventAssets((p) => {
+      latestPreload = p;
+      const bar = document.getElementById('pg-preload-bar-fill');
+      const txt = document.getElementById('pg-preload-text');
+      if (bar) bar.style.width = `${p.pct}%`;
+      if (txt) {
+        txt.textContent = p.done
+          ? `All ${p.total} assets ready${p.swReady ? ' (cached for outdoors)' : ''}`
+          : `Loading game assets: ${p.loaded}/${p.total} (${p.pct}%)`;
+      }
+    });
+  };
+
+  const closeTutorialOverlay = () => {
+    if (tutorialOverlayEl) {
+      tutorialOverlayEl.remove();
+      tutorialOverlayEl = null;
+    }
+  };
+
+  const showLocationReleasePrompt = () => {
+    closeTutorialOverlay();
+    tutorialBanner.classList.remove('visible');
+    const el = document.createElement('div');
+    el.className = 'pg-onb-wait-overlay';
+    el.innerHTML = `
+      <div class="pg-onb-card">
+        <h2>Event Started!</h2>
+        <p>PokeGrid uses your phone's GPS location so walking across campus moves your trainer. Your location is only used during the event.</p>
+        <button type="button" class="pg-game-btn primary" id="pg-enable-gps-play">Enable Location &amp; Play</button>
+      </div>
+    `;
+    app.appendChild(el);
+    tutorialOverlayEl = el;
+    el.querySelector('#pg-enable-gps-play')?.addEventListener('click', () => {
+      closeTutorialOverlay();
+      mpClient.sendTutorialAction('ack_release');
+      applyMovementMode('gps', null);
+      startGpsWatch();
+    });
+  };
+
+  const renderTutorialStepUI = () => {
+    if (tutorialStep === TUTORIAL_STEP.LEGACY_DONE || tutorialStep === TUTORIAL_STEP.DONE) {
+      closeTutorialOverlay();
+      tutorialBanner.classList.remove('visible');
+      return;
+    }
+    startAssetPreload();
+
+    if (tutorialStep === TUTORIAL_STEP.LOOK_AND_STARTER) {
+      closeTutorialOverlay();
+      tutorialBanner.classList.remove('visible');
+      const hasSeenIntro = (() => {
+        try {
+          return window.localStorage.getItem(INTRO_SEEN_KEY) === '1';
+        } catch {
+          return false;
         }
+      })();
+      const launchOnboard = () => openOnboarding('onboarding');
+      if (!hasSeenIntro && !window.location.search.includes('nointro')) {
+        try {
+          window.localStorage.setItem(INTRO_SEEN_KEY, '1');
+        } catch {
+          // ignore storage errors
+        }
+        clearQueuedMovement();
+        activeIntro = new IntroScreen(app, engine, () => {
+          activeIntro = null;
+          launchOnboard();
+        });
+      } else {
+        launchOnboard();
+      }
+      return;
+    }
+
+    if (tutorialStep === TUTORIAL_STEP.INDOOR_WALK) {
+      closeTutorialOverlay();
+      const target = gameHud.getEventConfig().tutorialWalkSteps ?? 3;
+      const rem = Math.max(0, target - tutorialWalkCount);
+      tutorialBanner.innerHTML = `<strong>Indoor Tutorial</strong><span>Walk ${target} steps inside the starting area (${rem} left)</span>`;
+      tutorialBanner.classList.add('visible');
+      return;
+    }
+
+    if (tutorialStep === TUTORIAL_STEP.GUARANTEED_CATCH) {
+      closeTutorialOverlay();
+      tutorialBanner.innerHTML = `<strong>Practice Catch</strong><span>First wild creature cannot flee and always catches!</span><button type="button" class="pg-game-btn primary" id="pg-tut-catch-btn">Catch Now</button>`;
+      tutorialBanner.classList.add('visible');
+      tutorialBanner.querySelector('#pg-tut-catch-btn')?.addEventListener('click', () => {
+        if (gameHud.isOverlayOpen()) return;
+        gameHud.startWildEncounter('pidgey', 3, 'grass', [33], {
+          guaranteedCatch: true,
+          onFinished: (outcome) => {
+            if (outcome === BattleOutcome.CAUGHT) {
+              mpClient.sendTutorialAction('complete_catch');
+            } else {
+              showToast('Try again — throw a Poké Ball to catch it!', 2800);
+            }
+          },
+        });
       });
-    } else if (shouldOnboard) {
-      openOnboarding('onboarding');
+      return;
+    }
+
+    if (tutorialStep === TUTORIAL_STEP.TRAINER_BATTLE) {
+      closeTutorialOverlay();
+      tutorialBanner.innerHTML = `<strong>Practice Trainer Battle</strong><span>Beat a Lv.5 Rattata to earn your rule card! Loss simply retries.</span><button type="button" class="pg-game-btn primary" id="pg-tut-trainer-btn">Battle Now</button>`;
+      tutorialBanner.classList.add('visible');
+      tutorialBanner.querySelector('#pg-tut-trainer-btn')?.addEventListener('click', () => {
+        if (gameHud.isOverlayOpen()) return;
+        const rattataId = resolveSpeciesId(engine.db, 'rattata');
+        gameHud.startTrainerBattle('rival_oaks_lab_squirtle', 'building', undefined, undefined, {
+          customEnemy: [{ speciesId: rattataId, level: 5, moves: [33] }],
+          onFinished: (outcome) => {
+            if (outcome === BattleOutcome.WON) {
+              mpClient.sendTutorialAction('complete_trainer');
+            } else {
+              showToast('Team healed! Tap Battle Now to retry.', 2800);
+            }
+          },
+        });
+      });
+      return;
+    }
+
+    if (tutorialStep === TUTORIAL_STEP.RULE_CARD) {
+      tutorialBanner.classList.remove('visible');
+      closeTutorialOverlay();
+      const ruleText = formatRuleCardText(gameHud.getEventConfig().qualificationCutoff);
+      const el = document.createElement('div');
+      el.className = 'pg-onb-wait-overlay';
+      el.innerHTML = `
+        <div class="pg-onb-card">
+          <h2>Event Rules &amp; Safety</h2>
+          <p class="pg-rule-highlight">${ruleText}</p>
+          <ul class="pg-safety-list">
+            ${SAFETY_RULES.map((r) => `<li>${r}</li>`).join('')}
+          </ul>
+          <button type="button" class="pg-game-btn primary" id="pg-safety-agree">I agree</button>
+        </div>
+      `;
+      app.appendChild(el);
+      tutorialOverlayEl = el;
+      el.querySelector('#pg-safety-agree')?.addEventListener('click', () => {
+        mpClient.sendTutorialAction('agree_safety');
+      });
+      return;
+    }
+
+    if (tutorialStep === TUTORIAL_STEP.WAITING) {
+      tutorialBanner.classList.remove('visible');
+      if (eventReleased) {
+        showLocationReleasePrompt();
+        return;
+      }
+      closeTutorialOverlay();
+      const el = document.createElement('div');
+      el.className = 'pg-onb-wait-overlay';
+      el.innerHTML = `
+        <div class="pg-onb-card">
+          <h2>Waiting for Start</h2>
+          <p>Stay indoors on Wi-Fi until the organiser releases everyone. Location permission will be requested when the event starts.</p>
+          <div class="pg-preload-wrap">
+            <div class="pg-preload-bar"><div id="pg-preload-bar-fill" style="width:${latestPreload.pct}%"></div></div>
+            <span id="pg-preload-text">${latestPreload.done ? `All ${latestPreload.total} assets ready` : `Loading game assets: ${latestPreload.loaded}/${latestPreload.total} (${latestPreload.pct}%)`}</span>
+          </div>
+          <div class="pg-wait-badge">${isLateJoiner ? 'Late joiner kit active (Lv.12 + 20 balls)' : 'Ready! Waiting for organiser signal...'}</div>
+        </div>
+      `;
+      app.appendChild(el);
+      tutorialOverlayEl = el;
     }
   };
 
   const openOnboarding = (mode: OnboardingMode) => {
     if (activeOnboarding) return;
     clearQueuedMovement();
-    activeOnboarding = new OnboardingScreen(app, engine, baker, activeProfile, mode, {
-      onLiveAppearanceChange: (draft, baked) => {
-        bakedAssets = baked;
-        player.setCustomSheetCanvas(baked.bakedWalkCanvas);
-        gameHud.setTrainerProfile(draft, baked, false);
+    const initParams = getInitialOnboardingParams(isLateJoiner, gameHud.getEventConfig());
+    activeOnboarding = new OnboardingScreen(
+      app,
+      engine,
+      baker,
+      activeProfile,
+      mode,
+      {
+        onLiveAppearanceChange: (draft, baked) => {
+          bakedAssets = baked;
+          player.setCustomSheetCanvas(baked.bakedWalkCanvas);
+          gameHud.setTrainerProfile(draft, baked, false);
+        },
+        onComplete: (saved, baked, completedMode) => {
+          activeOnboarding = null;
+          activeProfile = saved;
+          bakedAssets = baked;
+          player.setCustomSheetCanvas(baked.bakedWalkCanvas);
+          if (completedMode === 'onboarding') {
+            gameHud.resetNewGameForOnboarding(saved, isLateJoiner);
+            mpClient.sendTutorialAction('pick_starter');
+            showToast(
+              isLateJoiner
+                ? `Welcome, ${saved.name}! Late-joiner boost: Lv.${initParams.starterLevel} & ${initParams.startBalls} Poké Balls!`
+                : `Welcome, ${saved.name}! Walk indoors to start practicing.`,
+              2800
+            );
+          } else {
+            gameHud.setTrainerProfile(saved, baked, false);
+            showToast(`Updated Trainer Style (${saved.name})!`, 2400);
+          }
+        },
+        onCancel: () => {
+          activeOnboarding = null;
+          bakedAssets = baker.bakeCharacterAssets(activeProfile);
+          player.setCustomSheetCanvas(bakedAssets.bakedWalkCanvas);
+          gameHud.setTrainerProfile(activeProfile, bakedAssets, false);
+        },
       },
-      onComplete: (saved, baked, completedMode) => {
-        activeOnboarding = null;
-        activeProfile = saved;
-        bakedAssets = baked;
-        player.setCustomSheetCanvas(baked.bakedWalkCanvas);
-        gameHud.setTrainerProfile(saved, baked, completedMode === 'onboarding');
-        mpClient?.sendProfileUpdate(saved);
-        showToast(
-          completedMode === 'onboarding'
-            ? `Welcome, ${saved.name}! Go explore PokéGrid!`
-            : `Updated Trainer Style (${saved.name})!`,
-          2400
-        );
-      },
-      onCancel: () => {
-        activeOnboarding = null;
-        bakedAssets = baker.bakeCharacterAssets(activeProfile);
-        player.setCustomSheetCanvas(bakedAssets.bakedWalkCanvas);
-        gameHud.setTrainerProfile(activeProfile, bakedAssets, false);
-      },
-    });
+      initParams.starterLevel
+    );
   };
 
   let inBattleOverlay = false;
@@ -315,7 +632,7 @@ async function bootstrap(): Promise<void> {
     zeroBallsBanner.classList.add('visible');
   };
 
-  const gameHud = new GameHud(app, engine, {
+  const gameHud: GameHud = new GameHud(app, engine, {
     onToast: showToast,
     onBattleStateChanged: (inBattle) => {
       inBattleOverlay = inBattle;
@@ -325,20 +642,35 @@ async function bootstrap(): Promise<void> {
         autoPath = [];
         encounterBanner.classList.remove('visible', 'alert');
       }
-      dpad.style.display = inBattle ? 'none' : 'grid';
+      dpad.style.display = inBattle ? 'none' : movementMode === 'gps' ? 'none' : 'grid';
       if (inBattle) actionBtn.classList.remove('visible');
       updateZeroBallsBanner();
+      updateOutdoorHud();
     },
     onEncounterOfferChanged: (offer) => {
       if (offer && !inBattleOverlay) {
-        encounterBanner.textContent = 'Something is here!';
+        encounterBanner.textContent = 'Something is here! Tap to battle';
         encounterBanner.classList.add('visible', 'alert');
       } else {
         encounterBanner.classList.remove('visible', 'alert');
       }
     },
-    onInventoryChanged: () => updateZeroBallsBanner(),
+    onInventoryChanged: () => {
+      updateZeroBallsBanner();
+      updateOutdoorHud();
+    },
     onOpenCustomizer: () => openOnboarding('customize'),
+    onTogglePocketMode: () => setPocketMode(!pocketOverlay.classList.contains('visible')),
+    isPocketModeActive: () => pocketOverlay.classList.contains('visible'),
+    getGpsLabel: () =>
+      formatGpsQuality({
+        mode: movementMode,
+        status: gpsStatus,
+        accuracyM: gpsLastAccuracyM,
+        maxAccuracyM: gameHud.getEventConfig().gpsMaxAccuracyM ?? 25,
+      }).label,
+    getEventCode: () => mpClient.getEventCode(),
+    onDisconnectForReset: () => mpClient.disconnect(),
   });
   gameHud.setTrainerProfile(activeProfile, bakedAssets, activeProfile.hasCompletedOnboarding);
   baker.preloadAll(() => {
@@ -349,11 +681,6 @@ async function bootstrap(): Promise<void> {
   });
 
   const existingAuth = loadAuth();
-  if (existingAuth) {
-    startIntroOrOnboard();
-  } else {
-    pendingIntroOrOnboard = startIntroOrOnboard;
-  }
 
   const refreshActionBtnVisibility = () => {
     if (isBlockingOverlayOpen()) {
@@ -363,115 +690,67 @@ async function bootstrap(): Promise<void> {
     if (activeDoor || activeSign || activeNpc || activeRemotePlayer) actionBtn.classList.add('visible');
   };
 
-  btnToolsToggle.addEventListener('click', () => {
-    const collapsed = toolsDrawer.classList.toggle('collapsed');
-    btnToolsToggle.textContent = collapsed ? '⚙ Tools ▾' : '⚙ Tools ▴';
-  });
-
-  btnBattleTest.addEventListener('click', () => gameHud.startWildEncounter());
   encounterBanner.addEventListener('click', () => {
     gameHud.acceptPendingEncounter();
   });
-
-  gameHud.bindCompassAction(() => {
-    btnOrient.click();
-    gameHud.setCompassActive(paperMarioSpin, paperMarioSpin ? 'SPIN ON' : 'SPIN');
+  btnHelp.addEventListener('click', () => {
+    gameHud.openHelpPanel();
   });
-
-  let admin!: AdminEditor;
-  const syncAdminButton = () => {
-    btnAdmin.classList.toggle('active', admin.enabled);
-    btnAdmin.textContent = admin.enabled ? 'Exit Admin' : 'Admin Editor';
-    gameHud.setDockVisible(!admin.enabled);
-  };
-  admin = new AdminEditor(world, built, scene, {
-    onWorldChanged: () => {
-      rebuildInteractiveIndexes();
-      updateTileStatus();
-    },
-    showToast,
-    onResetRequested: async () => {
-      const freshRes = await fetch('/world.json', { cache: 'no-store' });
-      const fresh: WorldData = await freshRes.json();
-      admin.applySnapshot({
-        grid: fresh.grid,
-        collision: fresh.collision,
-        buildings: fresh.buildings,
-        trees: fresh.trees,
-        fences: fresh.fences,
-        signs: fresh.signs,
-      });
-    },
-  });
-
-  const cachedDraft = AdminEditor.loadCachedDraft();
-  if (cachedDraft) {
-    admin.applySnapshot(cachedDraft);
-  }
-
-  btnAdmin.addEventListener('click', () => {
-    admin.setEnabled(!admin.enabled);
-    syncAdminButton();
-    if (admin.enabled) {
-      showToast('Admin Editor active — paint terrain or stamp buildings/props', 2600);
+  nextStepBtn.addEventListener('click', () => {
+    if (latestNextStepKind === 'league') gameHud.openLeaguePanel();
+    else if (latestNextStepKind === 'catch' || latestNextStepKind === 'train' || latestNextStepKind === 'gym' || latestNextStepKind === 'heal' || latestNextStepKind === 'refill') {
+      gameHud.openMapPanel();
     }
   });
-  // Keep HUD button synced when drawer Done button closes editor
-  document.getElementById('adm-close')?.addEventListener('click', () => syncAdminButton());
-  if (window.location.hash.includes('admin')) {
-    admin.setEnabled(true);
-    syncAdminButton();
-  }
 
-  // Camera & Paper Mario World Orientation state
-  let topDownMode = false;
+  // Fixed North-up 2.5D camera (debug orientation/spin/view toggles removed for player builds)
   let camZoom = 1.0;
   let camSnapNeeded = false;
-  let paperMarioSpin = false;
-  let manualYawDeg = 0; // camera yaw degrees (-90 = camera west looking east)
-  let liveWorldHeadingDeg = 0;
-  let currentCamYawRad = 0;
+  const currentCamYawRad = 0;
   const camTarget = new THREE.Vector3(player.renderCol + 0.5, 0.7, player.renderRow + 0.5);
   const camPos = new THREE.Vector3(player.renderCol + 0.5, 14.5, player.renderRow + 16.5);
   camera.position.copy(camPos);
   camera.lookAt(camTarget);
 
-  const rotateWorldStep = (deltaHeadingDeg: number) => {
-    paperMarioSpin = false;
-    btnOrient.textContent = 'Orient: Manual';
-    btnOrient.classList.add('active');
-    manualYawDeg = (manualYawDeg - deltaHeadingDeg + 360) % 360;
-    const camHeading = ((360 - manualYawDeg) % 360 + 360) % 360;
-    showToast(`World rotated — ${Math.round(camHeading)}° heading`, 1400);
-  };
+  gameHud.setMapWorld(world, () => ({
+    row: player.row,
+    col: player.col,
+    facing: player.facing,
+    cameraYawRad: currentCamYawRad,
+  }));
 
-  btnRotL.addEventListener('click', () => rotateWorldStep(-90));
-  btnRotR.addEventListener('click', () => rotateWorldStep(90));
+  updateOutdoorHud = () => {
+    const cfg = gameHud.getEventConfig();
+    const earned = gameHud.getEarnedBadgeCount();
+    const required = cfg.badgesRequired ?? 4;
+    badgesBadge.textContent = `${earned}/${required} Badges`;
+    badgesBadge.classList.toggle('qualified', earned >= required);
 
-  btnOrient.addEventListener('click', () => {
-    paperMarioSpin = !paperMarioSpin;
-    if (paperMarioSpin) {
-      btnOrient.textContent = 'Orient: Paper Mario';
-      btnOrient.classList.add('active');
-      if (!gyroEnabled) void enableGyro();
-      showToast('Paper Mario world spin active — world rotates with orientation/Q & R', 2500);
+    cutoffBadge.textContent = formatCutoffCountdown(cfg.qualificationCutoff, gameHud.getServerNowMs());
+
+    const gpsDisp = formatGpsQuality({
+      mode: movementMode,
+      status: gpsStatus,
+      accuracyM: gpsLastAccuracyM,
+      maxAccuracyM: cfg.gpsMaxAccuracyM ?? 25,
+    });
+    gpsBadge.textContent = gpsDisp.label;
+    gpsBadge.className = `pg-hud-pill gps ${gpsDisp.tone}`;
+
+    const next = gameHud.getNextStep();
+    latestNextStepKind = next.kind;
+    nextStepTagEl.textContent = next.label;
+    nextStepTextEl.textContent = next.text;
+    nextStepBtn.dataset.stepKind = next.kind;
+    if (typeof next.angleDeg === 'number') {
+      nextStepArrowEl.style.display = 'inline-block';
+      nextStepArrowEl.style.transform = `rotate(${Math.round(next.angleDeg)}deg)`;
     } else {
-      manualYawDeg = 0;
-      btnOrient.textContent = 'Orient: Fixed';
-      btnOrient.classList.remove('active');
-      showToast('World orientation locked North-up', 1600);
+      nextStepArrowEl.style.display = 'none';
     }
-  });
-
-  btnView.addEventListener('click', () => {
-    topDownMode = !topDownMode;
-    btnView.textContent = topDownMode ? 'View: Overview' : 'View: 2.5D';
-    btnView.classList.toggle('active', topDownMode);
-    if (scene.fog instanceof THREE.Fog) {
-      scene.fog.near = topDownMode ? 75 : 38;
-      scene.fog.far = topDownMode ? 170 : 95;
-    }
-  });
+    hud.style.display = inBattleOverlay ? 'none' : 'flex';
+  };
+  window.setInterval(updateOutdoorHud, 1000);
 
   window.addEventListener(
     'wheel',
@@ -488,6 +767,7 @@ async function bootstrap(): Promise<void> {
   let autoPath: Direction[] = [];
 
   const pushDir = (dir: Direction) => {
+    if (movementMode === 'gps') return;
     autoPath = [];
     queuedDir = dir;
     if (!heldDirs.includes(dir)) heldDirs.push(dir);
@@ -519,19 +799,71 @@ async function bootstrap(): Promise<void> {
         mpStatusBadge.textContent = `Online (${count})`;
         mpStatusBadge.classList.add('online');
         mpStatusBadge.classList.remove('offline');
-        coordsLine.dataset.mp = `Online (${count})`;
       } else {
         mpStatusBadge.textContent = 'Offline';
         mpStatusBadge.classList.add('offline');
         mpStatusBadge.classList.remove('online');
-        delete coordsLine.dataset.mp;
       }
     },
-    onAuthOk: (record) => {
+    onAuthOk: (record, _activeMatchId, meta) => {
       gameHud.handleAuthOkSave(record.saveVersion, record.state);
       gameHud.syncGymCooldowns(record.cooldowns ?? {});
       gameHud.flushPendingGymResults();
+      try {
+        if (localStorageAdapter.getItem(RESYNC_FLAG_KEY) === '1') {
+          localStorageAdapter.setItem(RESYNC_FLAG_KEY, '');
+          showToast('Game reloaded and resynced with the server.', 3000);
+        }
+      } catch {
+        // Ignore storage errors
+      }
+      if (meta) {
+        eventReleased = meta.eventReleased;
+        gameHud.setEventPaused(meta.eventPaused, meta.eventPauseReason);
+      }
+      isLateJoiner = Boolean(record.lateJoiner);
+      const prevStep = tutorialStep;
+      tutorialStep = record.tutorialStep;
+      updateOutdoorHud();
+      if (prevStep === TUTORIAL_STEP.WAITING && tutorialStep === TUTORIAL_STEP.DONE) {
+        showLocationReleasePrompt();
+      } else {
+        renderTutorialStepUI();
+      }
     },
+    onTutorialUpdate: (msg) => {
+      eventReleased = msg.released;
+      isLateJoiner = msg.lateJoiner;
+      if (msg.state && typeof msg.saveVersion === 'number') {
+        gameHud.applyServerState(msg.state, msg.saveVersion);
+      }
+      if (msg.rewardApplied) {
+        const parts: string[] = [];
+        if (msg.rewardApplied.pokeBalls) parts.push(`+${msg.rewardApplied.pokeBalls} Poké Balls`);
+        if (msg.rewardApplied.potions) parts.push(`+${msg.rewardApplied.potions} Potions`);
+        if (parts.length > 0) showToast(`Tutorial reward: ${parts.join(', ')}!`, 2800);
+      }
+      const wasWaitingOrRules =
+        tutorialStep === TUTORIAL_STEP.WAITING || tutorialStep === TUTORIAL_STEP.RULE_CARD;
+      tutorialStep = msg.tutorialStep;
+      if (msg.released && wasWaitingOrRules && tutorialStep === TUTORIAL_STEP.DONE) {
+        showLocationReleasePrompt();
+      } else {
+        renderTutorialStepUI();
+      }
+    },
+    onConfigUpdate: (msg) => {
+      eventReleased = msg.eventReleased;
+      gameHud.setEventConfig(msg.config);
+      gameHud.setEventPaused(msg.eventPaused, msg.pauseReason ?? null);
+      gpsFilter.configure({
+        maxAccuracyM: msg.config.gpsMaxAccuracyM,
+        minMoveM: msg.config.gpsMinMoveM,
+      });
+      clientSpeedTracker.configure(msg.config.speedLockKmh, 15_000);
+    },
+    onCooldownsUpdate: (cooldowns) => gameHud.syncGymCooldowns(cooldowns),
+    onBadgeRevoked: (msg) => gameHud.handleBadgeRevoked(msg),
     onSaveOk: (version) => {
       gameHud.handleSaveOk(version);
     },
@@ -552,33 +884,37 @@ async function bootstrap(): Promise<void> {
       player.setFacing(facing);
       updateTileStatus();
     },
+    onPositionUpdate: (msg) => handleServerPositionUpdate(msg),
+    onModeUpdate: (mode, expiresAt) => applyMovementMode(mode, expiresAt),
     onRemotePlayersChanged: (players) => {
       built.syncRemotePlayers(players, baker);
+      gameHud.handleRemotePlayersChanged();
       updateTileStatus();
     },
-    onPvpInvite: (fromName, roomCode) => {
-      gameHud.showDialogue(`${fromName} challenged you to a Link Cable PVP Battle!`, [
-        {
-          label: 'Accept Duel!',
-          primary: true,
-          onClick: () => {
-            gameHud.closeModal();
-            gameHud.joinPvpRoom(roomCode);
-          },
-        },
-        { label: 'Decline', onClick: () => gameHud.closeModal() },
-      ]);
+    onPvpInvite: (fromName, challengeId, expiresAt) => {
+      gameHud.handlePvpInvite(fromName, challengeId, expiresAt);
     },
+    onPvpTeamSelect: (msg) => gameHud.handlePvpTeamSelect(msg),
+    onPvpMatchStart: (msg) => gameHud.handlePvpMatchStart(msg),
+    onPvpTurnResult: (msg) => void gameHud.handlePvpTurnResult(msg),
+    onPvpSwitchUpdate: (msg) => void gameHud.handlePvpSwitchUpdate(msg),
+    onPvpState: (msg) => gameHud.handlePvpState(msg),
     onRuleError: (msg) => showToast(msg, 2400),
     onConfig: (config, serverNow) => {
       gameHud.setEventConfig(config);
       gameHud.setServerClockOffset(serverNow);
+      gpsFilter.configure({
+        maxAccuracyM: config.gpsMaxAccuracyM,
+        minMoveM: config.gpsMinMoveM,
+      });
+      clientSpeedTracker.configure(config.speedLockKmh, 15_000);
     },
     onGymTicket: (ticket) => gameHud.handleGymTicket(ticket),
     onGymDenied: (reason) => gameHud.handleGymDenied(reason),
     onBadgeGranted: (msg) => gameHud.handleBadgeGranted(msg),
     onGymLossRecorded: (msg) => gameHud.handleGymLossRecorded(msg),
     onGymError: (code, message) => gameHud.handleGymError(code, message),
+    onLeagueUpdate: (msg) => gameHud.handleLeagueUpdate(msg),
   });
   gameHud.setSaveSyncSender((version, state) => {
     mpClient.sendStateSync(state, version);
@@ -588,6 +924,21 @@ async function bootstrap(): Promise<void> {
     (ticketId, won) => mpClient.sendGymResult(ticketId, won),
     () => mpClient.isConnected()
   );
+  gameHud.setPvpSenders({
+    sendChallenge: (targetPlayerId) => mpClient.sendChallenge(targetPlayerId),
+    sendReply: (challengeId, accept) => mpClient.sendPvpReply(challengeId, accept),
+    sendTeam: (matchId, partyIdx) => mpClient.sendPvpTeam(matchId, partyIdx),
+    sendAction: (matchId, turn, action) => mpClient.sendPvpAction(matchId, turn, action),
+    sendSwitch: (matchId, partyIdx) => mpClient.sendPvpSwitch(matchId, partyIdx),
+    isOnline: () => mpClient.isConnected(),
+    getRemotePlayers: () => mpClient.getRemotePlayers(),
+    getPlayerPos: () => ({ row: player.row, col: player.col }),
+  });
+  gameHud.setLeagueSenders({
+    sendCheckin: (code) => mpClient.sendLeagueCheckin(code),
+    sendTeam: (picks) => mpClient.sendLeagueTeam(picks),
+    isOnline: () => mpClient.isConnected(),
+  });
 
   const showJoinOverlay = (notice?: string) => {
     clearQueuedMovement();
@@ -656,11 +1007,6 @@ async function bootstrap(): Promise<void> {
             2600
           );
           mpClient.connect(activeProfile, gameHud.store.state, player.row, player.col, player.facing);
-          if (pendingIntroOrOnboard) {
-            const next = pendingIntroOrOnboard;
-            pendingIntroOrOnboard = null;
-            next();
-          }
         })
         .catch(() => {
           errEl.textContent = 'Network error. Check your connection and try again.';
@@ -678,6 +1024,10 @@ async function bootstrap(): Promise<void> {
 
   const triggerInteract = () => {
     if (activeDoor) {
+      if (speedLocked && gameHud.getGymForBuilding(activeDoor.id)) {
+        showToast('Slow down! Gym entry is paused while the speed lock is active.', 2800);
+        return;
+      }
       actionBtn.classList.remove('visible');
       gameHud.interactDoor(activeDoor);
     } else if (activeRemotePlayer) {
@@ -699,24 +1049,7 @@ async function bootstrap(): Promise<void> {
     const tag = (e.target as HTMLElement | null)?.tagName;
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
 
-    if (admin.enabled && (e.ctrlKey || e.metaKey) && e.code === 'KeyZ') {
-      e.preventDefault();
-      admin.undo();
-      return;
-    }
-
     if (isBlockingOverlayOpen()) return;
-
-    if (e.code === 'KeyQ') {
-      e.preventDefault();
-      rotateWorldStep(-90);
-      return;
-    }
-    if (e.code === 'KeyR') {
-      e.preventDefault();
-      rotateWorldStep(90);
-      return;
-    }
 
     const d = keyToDir[e.code];
     if (d) {
@@ -749,7 +1082,7 @@ async function bootstrap(): Promise<void> {
     btn.addEventListener('pointercancel', stop);
   });
 
-  // Ground raycasting: Admin edit when enabled, click-to-walk otherwise
+  // Ground raycasting: click-to-walk in manual mode
   const raycaster = new THREE.Raycaster();
   const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
   const pickTileFromPointer = (clientX: number, clientY: number): [number, number] | null => {
@@ -764,253 +1097,156 @@ async function bootstrap(): Promise<void> {
     return [Math.floor(hit.z), Math.floor(hit.x)];
   };
 
-  renderer.domElement.addEventListener('pointerdown', (e) => {
-    if (!admin.enabled || e.button !== 0) return;
-    const tile = pickTileFromPointer(e.clientX, e.clientY);
-    if (tile) admin.onPointerDown(tile[0], tile[1]);
-  });
-
-  renderer.domElement.addEventListener('pointermove', (e) => {
-    if (!admin.enabled) return;
-    const tile = pickTileFromPointer(e.clientX, e.clientY);
-    admin.onPointerMove(tile ? tile[0] : -1, tile ? tile[1] : -1);
-  });
-
-  window.addEventListener('pointerup', () => {
-    if (admin.enabled) admin.onPointerUp();
-  });
-
-  renderer.domElement.addEventListener('pointerleave', () => {
-    if (admin.enabled) admin.updateHover(null, null);
-  });
-
   renderer.domElement.addEventListener('click', (e) => {
-    if (admin.enabled || isBlockingOverlayOpen()) return;
+    if (isBlockingOverlayOpen()) return;
+    if (movementMode === 'gps') return;
     const tile = pickTileFromPointer(e.clientX, e.clientY);
     if (!tile) return;
+    if (tutorialStep === TUTORIAL_STEP.INDOOR_WALK) {
+      const radius = gameHud.getEventConfig().tutorialAreaRadius ?? 4;
+      if (!isInsideTutorialArea(tile[0], tile[1], world.playerStart, radius)) {
+        showToast('Stay inside the indoor tutorial area for now.', 2000);
+        return;
+      }
+    }
     const path = findWalkablePath(player.row, player.col, tile[0], tile[1], world);
     if (path.length > 0) {
       autoPath = path;
     }
   });
 
-  // Quick warp buttons
-  btnCenter.addEventListener('click', () => {
-    autoPath = [];
-    queuedDir = null;
-    player.snapTo(world.playerStart[0], world.playerStart[1], world);
-    camSnapNeeded = true;
-    updateTileStatus();
-    showToast(`Teleported to spawn (${world.playerStart[0]}, ${world.playerStart[1]})`);
-  });
-
-  const pokecenter = world.buildings.find((b) => b.kind === 'pokecenter');
-  btnPokecenter.addEventListener('click', () => {
-    if (!pokecenter) return;
-    autoPath = [];
-    queuedDir = null;
-    const [wr, wc] = findNearestWalkable(pokecenter.doorRow + 1, pokecenter.doorCol, world);
-    player.snapTo(wr, wc, world);
-    player.facing = 'up';
-    camSnapNeeded = true;
-    updateTileStatus();
-    showToast(`Arrived at ${pokecenter.name} (${wr}, ${wc})`);
-  });
-
-  // Google Maps-style Gyro / Compass & 4-Way Movement Heading
-  let gyroEnabled = false;
-  let hasHardwareCompass = false;
-  let smoothCompassDeg: number | null = null;
-  let orientationListener: ((ev: DeviceOrientationEvent) => void) | null = null;
-
-  const extractCompassHeading = (ev: DeviceOrientationEvent): number | null => {
-    const anyEv = ev as DeviceOrientationEvent & { webkitCompassHeading?: number };
-    if (typeof anyEv.webkitCompassHeading === 'number' && Number.isFinite(anyEv.webkitCompassHeading)) {
-      return anyEv.webkitCompassHeading;
-    }
-    if (typeof ev.alpha === 'number' && Number.isFinite(ev.alpha)) {
-      const screenAngle = window.screen?.orientation?.angle ?? 0;
-      return (((360 - ev.alpha) + screenAngle) % 360 + 360) % 360;
-    }
-    return null;
-  };
-
-  const applyHeadingToPlayer = (rawCompassDeg: number) => {
-    if (smoothCompassDeg === null) {
-      smoothCompassDeg = rawCompassDeg;
-    } else {
-      const delta = ((rawCompassDeg - smoothCompassDeg + 540) % 360) - 180;
-      smoothCompassDeg = (smoothCompassDeg + delta * 0.28 + 360) % 360;
-    }
-    const { dir, mapAngleDeg } = compassDegToMapDirection(smoothCompassDeg, world.gps.rotationDeg, player.facing);
-    liveWorldHeadingDeg = mapAngleDeg;
-    player.setFacing(dir);
-    player.setCompassCone(mapAngleDeg);
-    btnGyro.textContent = `Gyro ${Math.round(mapAngleDeg)}° ${DIR_SHORT[dir]}`;
-  };
-
-  const disableGyro = () => {
-    gyroEnabled = false;
-    hasHardwareCompass = false;
-    smoothCompassDeg = null;
-    if (orientationListener) {
-      window.removeEventListener('deviceorientationabsolute', orientationListener as EventListener);
-      window.removeEventListener('deviceorientation', orientationListener as EventListener);
-      orientationListener = null;
-    }
-    player.setCompassCone(null);
-    btnGyro.textContent = 'Gyro: Off';
-    btnGyro.classList.remove('active');
-  };
-
-  const enableGyro = async () => {
-    const DevOrient = DeviceOrientationEvent as unknown as {
-      requestPermission?: () => Promise<'granted' | 'denied'>;
-    };
-    if (typeof DevOrient?.requestPermission === 'function') {
-      try {
-        const perm = await DevOrient.requestPermission();
-        if (perm !== 'granted') {
-          showToast('Gyro permission denied');
-          return;
-        }
-      } catch (err) {
-        showToast(`Gyro permission error: ${String(err)}`);
-        return;
-      }
-    }
-
-    gyroEnabled = true;
-    hasHardwareCompass = false;
-    liveWorldHeadingDeg = DIR_ANGLE[player.facing];
-    btnGyro.classList.add('active');
-    player.setCompassCone(DIR_ANGLE[player.facing]);
-    btnGyro.textContent = `Gyro ${DIR_ANGLE[player.facing]}° ${DIR_SHORT[player.facing]}`;
-
-    let gotAbsolute = false;
-    orientationListener = (ev: DeviceOrientationEvent) => {
-      if (!gyroEnabled) return;
-      if (ev.type === 'deviceorientationabsolute') gotAbsolute = true;
-      else if (gotAbsolute) return;
-      const heading = extractCompassHeading(ev);
-      if (heading === null) return;
-      hasHardwareCompass = true;
-      applyHeadingToPlayer(heading);
-    };
-
-    const win = window as Window;
-    win.addEventListener('deviceorientationabsolute', orientationListener as EventListener, true);
-    win.addEventListener('deviceorientation', orientationListener as EventListener, true);
-    showToast('Gyro compass active — sprite snaps to 4 directions', 2400);
-  };
-
-  btnGyro.addEventListener('click', () => {
-    if (gyroEnabled) disableGyro();
-    else void enableGyro();
-  });
-
-  // Live Browser GPS watch toggle
+  // Live GPS pipeline: watchPosition -> filter -> rate-limited sendPosition
   let gpsWatchId: number | null = null;
-  const applyGpsPosition = (pos: GeolocationPosition) => {
-    if (pos.coords.accuracy > 50) {
-      btnGps.textContent = `GPS ±${Math.round(pos.coords.accuracy)}m`;
+  let gpsPendingTimer: number | null = null;
+  let gpsPendingAccuracy = 25;
+
+  const showGpsPermissionHelp = () => {
+    let panel = document.getElementById('pg-gps-help');
+    if (panel) {
+      panel.classList.add('visible');
       return;
     }
-    const prevR = player.row;
-    const prevC = player.col;
-    const { row, col } = latLonToGrid(pos.coords.latitude, pos.coords.longitude, world.gps);
-    const outOfBounds = row < 0 || row >= world.height || col < 0 || col >= world.width;
-    const [wr, wc] = findNearestWalkable(row, col, world);
-    const dist = Math.hypot(wr - prevR, wc - prevC);
+    panel = document.createElement('div');
+    panel.id = 'pg-gps-help';
+    panel.className = 'pg-gps-help';
+    panel.innerHTML = `
+      <div class="pg-gps-help-card">
+        <h3>Location permission needed</h3>
+        <p><strong>Android Chrome:</strong> tap the lock icon in the address bar → Permissions → Location → Allow, then reload.</p>
+        <p><strong>iOS Safari:</strong> tap <em>aA</em> → Website Settings → Location → Allow, then reload.</p>
+        <p>Still stuck? <strong>Find an organiser</strong> for a temporary manual mode grant.</p>
+        <button type="button" id="pg-gps-help-close" class="pg-tap-target">Close</button>
+      </div>
+    `;
+    app.appendChild(panel);
+    panel.querySelector('#pg-gps-help-close')?.addEventListener('click', () => panel?.classList.remove('visible'));
+  };
 
-    // Point player toward GPS movement vector (or course heading) rasterized to 4 directions
-    if (typeof pos.coords.heading === 'number' && Number.isFinite(pos.coords.heading) && (pos.coords.speed ?? 0) > 0.4) {
-      const { dir, mapAngleDeg } = compassDegToMapDirection(pos.coords.heading, world.gps.rotationDeg, player.facing);
-      player.setFacing(dir);
-      if (!hasHardwareCompass) {
-        liveWorldHeadingDeg = mapAngleDeg;
-        player.setCompassCone(mapAngleDeg);
-      }
-    } else if (dist >= 0.6) {
-      const mv = movementDeltaToDirection(wr - prevR, wc - prevC);
-      if (mv) {
-        player.setFacing(mv.dir);
-        if (!hasHardwareCompass) {
-          liveWorldHeadingDeg = mv.mapAngleDeg;
-          if (gyroEnabled) player.setCompassCone(mv.mapAngleDeg);
-        }
-      }
-    }
-
-    if (dist >= 15) {
-      player.snapTo(wr, wc, world);
-      camSnapNeeded = true;
-    } else if (dist >= 1) {
-      autoPath = findWalkablePath(prevR, prevC, wr, wc, world);
-    }
-    btnGps.textContent = `GPS ±${Math.round(pos.coords.accuracy)}m`;
-    if (dist > 0) {
-      gameHud.handleGpsMoveEncounter(
-        wr,
-        wc,
-        dist * world.gps.metersPerTile,
-        isOnOrAdjacentToGrass(wr, wc, world),
-        Date.now()
-      );
-    }
-    updateTileStatus();
-    if (outOfBounds) {
-      showToast('GPS locked — clamped to test map edge', 3000);
+  const flushGpsPending = () => {
+    const flushed = gpsFilter.flushPending(Date.now());
+    if (flushed?.sendNow && flushed.lat !== undefined && flushed.lon !== undefined) {
+      mpClient.sendPosition(flushed.lat, flushed.lon, gpsPendingAccuracy);
     }
   };
 
-  btnGps.addEventListener('click', () => {
-    if (gpsWatchId !== null) {
-      navigator.geolocation.clearWatch(gpsWatchId);
-      gpsWatchId = null;
-      btnGps.textContent = 'GPS: Off';
-      btnGps.classList.remove('active');
-      showToast('Live GPS tracking paused — keyboard/tap controls active');
+  const handleGpsPosition = (pos: GeolocationPosition) => {
+    const nowMs = Date.now();
+    const acc = pos.coords.accuracy;
+    const maxAcc = gameHud.getEventConfig().gpsMaxAccuracyM ?? 25;
+    gpsStatus = 'ok';
+    gpsLastAccuracyM = acc;
+    const res = gpsFilter.ingest({
+      lat: pos.coords.latitude,
+      lon: pos.coords.longitude,
+      accuracy: acc,
+      tsMs: nowMs,
+    });
+    if (!res.accepted && res.reason === 'accuracy') {
+      updateOutdoorHud();
       return;
     }
+    if (!res.accepted && res.reason === 'rate_limit') {
+      gpsPendingAccuracy = Math.min(acc, maxAcc);
+    }
+    updateOutdoorHud();
+    if (res.sendNow && res.lat !== undefined && res.lon !== undefined) {
+      gpsPendingAccuracy = Math.min(acc, maxAcc);
+      const speed = clientSpeedTracker.recordPosition(res.lat, res.lon, nowMs);
+      applySpeedLocked(speed.locked);
+      mpClient.sendPosition(res.lat, res.lon, gpsPendingAccuracy);
+    }
+  };
+
+  startGpsWatch = () => {
+    if (gpsWatchId !== null) return;
     if (!window.isSecureContext) {
-      showToast('Mobile GPS requires HTTPS! Open https://10.134.222.247:4173/', 4000);
+      gpsStatus = 'blocked';
+      updateOutdoorHud();
+      showToast('Mobile GPS requires HTTPS. Open the event link on a secure https:// page.', 4000);
       return;
     }
     if (!('geolocation' in navigator)) {
-      showToast('Browser Geolocation API unavailable here');
+      gpsStatus = 'blocked';
+      updateOutdoorHud();
+      showToast('GPS is unavailable in this browser, so find an organiser for manual mode.', 3200);
       return;
     }
-    btnGps.textContent = 'GPS: Wait...';
-    btnGps.classList.add('active');
+    gpsActive = true;
+    gpsStatus = 'waiting';
+    gpsFilter.reset();
+    clientSpeedTracker.recordStill();
+    updateOutdoorHud();
+    void wakeLock.setNeeded(true);
     const onGpsErr = (err: GeolocationPositionError) => {
-      btnGps.textContent = 'GPS: Blocked';
-      btnGps.classList.remove('active');
+      gpsStatus = 'blocked';
       if (gpsWatchId !== null) navigator.geolocation.clearWatch(gpsWatchId);
       gpsWatchId = null;
-      showToast(`GPS error (${err.code}): ${err.message}`, 4000);
+      gpsActive = false;
+      updateOutdoorHud();
+      void wakeLock.setNeeded(pocketOverlay.classList.contains('visible'));
+      if (err.code === 1) showGpsPermissionHelp();
+      else if (err.code === 2) showToast('GPS signal was lost, so step outside into open sky and wait.', 4000);
+      else showToast('GPS timed out, so stay still outdoors for a moment or ask an organiser.', 4000);
     };
     // Trigger immediate prompt directly inside tap handler, then continue watching
-    navigator.geolocation.getCurrentPosition(applyGpsPosition, onGpsErr, {
+    navigator.geolocation.getCurrentPosition(handleGpsPosition, onGpsErr, {
       enableHighAccuracy: true,
       maximumAge: 3000,
       timeout: 12000,
     });
-    gpsWatchId = navigator.geolocation.watchPosition(applyGpsPosition, onGpsErr, {
+    gpsWatchId = navigator.geolocation.watchPosition(handleGpsPosition, onGpsErr, {
       enableHighAccuracy: true,
       maximumAge: 3000,
       timeout: 15000,
     });
-  });
+    if (gpsPendingTimer !== null) window.clearInterval(gpsPendingTimer);
+    gpsPendingTimer = window.setInterval(flushGpsPending, 500);
+  };
+
+  stopGpsWatch = () => {
+    if (gpsWatchId !== null && 'geolocation' in navigator) {
+      navigator.geolocation.clearWatch(gpsWatchId);
+    }
+    gpsWatchId = null;
+    if (gpsPendingTimer !== null) {
+      window.clearInterval(gpsPendingTimer);
+      gpsPendingTimer = null;
+    }
+    gpsActive = false;
+    gpsFilter.reset();
+    clientSpeedTracker.recordStill();
+    gpsStatus = movementMode === 'gps' ? 'waiting' : 'manual';
+    updateOutdoorHud();
+    void wakeLock.setNeeded(pocketOverlay.classList.contains('visible'));
+  };
 
   const updateTileStatus = () => {
     const sem = world.grid[player.row * world.width + player.col];
     const zoneLabel = SEM_LABELS[sem] ?? 'Zone';
-    zonePill.textContent = zoneLabel;
-    coordsLine.textContent = `Grid (${player.row}, ${player.col}) · Facing ${player.facing.toUpperCase()}`;
     gameHud.updateZoneBanner(zoneLabel, player.row, player.col, player.facing);
     gameHud.setOverworldMusic(sem);
     updateZeroBallsBanner();
+    updateOutdoorHud();
 
     activeDoor = doorAt.get(tileKey(player.row, player.col)) ?? null;
     if (activeDoor) {
@@ -1026,7 +1262,7 @@ async function bootstrap(): Promise<void> {
     activeRemotePlayer =
       mpClient
         .getRemotePlayers()
-        .find((rp) => Math.abs(rp.row - player.row) + Math.abs(rp.col - player.col) === 1) ?? null;
+        .find((rp) => Math.max(Math.abs(rp.row - player.row), Math.abs(rp.col - player.col)) <= 3) ?? null;
 
     if (activeDoor) {
       const gym = gameHud.getGymForBuilding(activeDoor.id);
@@ -1049,6 +1285,65 @@ async function bootstrap(): Promise<void> {
     }
   };
 
+  const fadeAndSnapTo = (row: number, col: number) => {
+    renderer.domElement.style.transition = 'opacity 140ms ease';
+    renderer.domElement.style.opacity = '0.15';
+    window.setTimeout(() => {
+      player.snapTo(row, col, world);
+      camSnapNeeded = true;
+      updateTileStatus();
+      renderer.domElement.style.opacity = '1';
+    }, 150);
+  };
+
+  handleServerPositionUpdate = (msg) => {
+    if (msg.outOfBounds) {
+      const direction = msg.outOfBoundsDirection ?? 'outside the map';
+      const back = msg.returnDirection ?? 'inside';
+      const oobMsg = msg.warning ?? `You left the play area (${direction}). Head ${back} to return.`;
+      oobBanner.textContent = oobMsg;
+      oobBanner.classList.add('visible');
+      showToast(oobMsg, 4200);
+    } else {
+      oobBanner.classList.remove('visible');
+    }
+    applySpeedLocked(msg.speedLocked, msg.warning);
+
+    const action = getGpsArrivalAction(player.row, player.col, msg.row, msg.col, world, 15);
+    if (action.kind === 'stay') {
+      updateTileStatus();
+      return;
+    }
+    if (action.kind === 'jump') {
+      // Over 15 tiles: fade and jump (no encounter distance counts for a jump)
+      fadeAndSnapTo(msg.row, msg.col);
+      return;
+    }
+    if (action.path.length > 0) {
+      const dirs: Direction[] = [];
+      let pr = player.row;
+      let pc = player.col;
+      for (const pt of action.path) {
+        const mv = movementDeltaToDirection(pt.row - pr, pt.col - pc);
+        if (mv) dirs.push(mv.dir);
+        pr = pt.row;
+        pc = pt.col;
+      }
+      autoPath = dirs;
+    }
+    if (movementMode === 'gps' && !speedLocked) {
+      const distMeters = action.distTiles * world.gps.metersPerTile;
+      gameHud.handleGpsMoveEncounter(
+        msg.row,
+        msg.col,
+        distMeters,
+        isOnOrAdjacentToGrass(msg.row, msg.col, world),
+        Date.now()
+      );
+    }
+    updateTileStatus();
+  };
+
   updateTileStatus();
 
   window.addEventListener('resize', () => {
@@ -1065,44 +1360,61 @@ async function bootstrap(): Promise<void> {
     prevTime = now;
 
     if (!player.isMoving() && !isBlockingOverlayOpen()) {
-      const rawScreenDir = heldDirs.length > 0 ? heldDirs[heldDirs.length - 1] : null;
+      const rawScreenDir =
+        movementMode === 'gps'
+          ? null
+          : heldDirs.length > 0
+            ? heldDirs[heldDirs.length - 1]
+            : null;
       const nextDir = rawScreenDir
         ? screenDirToGridDir(rawScreenDir, currentCamYawRad)
-        : (queuedDir ? screenDirToGridDir(queuedDir, currentCamYawRad) : autoPath.shift());
+        : (queuedDir && movementMode !== 'gps'
+            ? screenDirToGridDir(queuedDir, currentCamYawRad)
+            : autoPath.shift());
       queuedDir = null;
       if (nextDir) {
-        player.tryStep(nextDir, world);
-        if (!hasHardwareCompass) {
-          liveWorldHeadingDeg = DIR_ANGLE[nextDir];
-          if (gyroEnabled) {
-            player.setCompassCone(DIR_ANGLE[nextDir]);
-            btnGyro.textContent = `Gyro ${DIR_ANGLE[nextDir]}° ${DIR_SHORT[nextDir]}`;
+        let allowStep = true;
+        if (tutorialStep === TUTORIAL_STEP.INDOOR_WALK) {
+          const delta: Record<Direction, [number, number]> = {
+            down: [1, 0],
+            up: [-1, 0],
+            left: [0, -1],
+            right: [0, 1],
+          };
+          const [dr, dc] = delta[nextDir];
+          const radius = gameHud.getEventConfig().tutorialAreaRadius ?? 4;
+          if (!isInsideTutorialArea(player.row + dr, player.col + dc, world.playerStart, radius)) {
+            allowStep = false;
+            player.setFacing(nextDir);
           }
         }
+        if (allowStep) player.tryStep(nextDir, world);
       }
     }
 
     const { finishedStep } = player.update(dt);
     if (finishedStep) {
       gameHud.recordStep();
-      mpClient.sendMove(player.row, player.col, player.facing);
       updateTileStatus();
-      if (gpsWatchId === null) {
-        const sem = world.grid[player.row * world.width + player.col];
-        gameHud.handleManualStepEncounter(player.row, player.col, sem, Date.now());
+      if (movementMode === 'manual') {
+        mpClient.sendMove(player.row, player.col, player.facing);
+        if (tutorialStep === TUTORIAL_STEP.INDOOR_WALK) {
+          tutorialWalkCount += 1;
+          const target = gameHud.getEventConfig().tutorialWalkSteps ?? 3;
+          if (tutorialWalkCount >= target) {
+            mpClient.sendTutorialAction('complete_walk');
+          } else {
+            renderTutorialStepUI();
+          }
+        } else if (tutorialStep === TUTORIAL_STEP.LEGACY_DONE || tutorialStep === TUTORIAL_STEP.DONE) {
+          const sem = world.grid[player.row * world.width + player.col];
+          gameHud.handleManualStepEncounter(player.row, player.col, sem, Date.now());
+        }
       }
     }
     gameHud.tickEncounters(Date.now());
 
-    // Smooth Paper Mario orbital yaw interpolation + billboard tracking
-    const desiredYawDeg = paperMarioSpin ? -liveWorldHeadingDeg : manualYawDeg;
-    const desiredYawRad = (desiredYawDeg * Math.PI) / 180;
-    const yawDiff = Math.atan2(Math.sin(desiredYawRad - currentCamYawRad), Math.cos(desiredYawRad - currentCamYawRad));
-    if (camSnapNeeded) {
-      currentCamYawRad = desiredYawRad;
-    } else {
-      currentCamYawRad += yawDiff * (1 - Math.exp(-7 * dt));
-    }
+    // Fixed North-up billboard tracking & camera follow
     built.setBillboardYaw(currentCamYawRad);
     player.setCameraYaw(currentCamYawRad);
     if (zeroBallsBanner.classList.contains('visible')) {
@@ -1111,14 +1423,12 @@ async function bootstrap(): Promise<void> {
 
     const px = player.renderCol + 0.5;
     const pz = player.renderRow + 0.5;
-    const distXZ = (topDownMode ? 14 : 15.8) * camZoom;
-    const distY = (topDownMode ? 42 : 14.5) * camZoom;
-    const lookAhead = topDownMode ? 0 : 1.0;
+    const distXZ = 15.8 * camZoom;
+    const distY = 14.5 * camZoom;
+    const lookAhead = 1.0;
 
-    const sinY = Math.sin(currentCamYawRad);
-    const cosY = Math.cos(currentCamYawRad);
-    const desiredTarget = new THREE.Vector3(px - sinY * lookAhead, topDownMode ? 0 : 0.7, pz - cosY * lookAhead);
-    const desiredPos = new THREE.Vector3(px + sinY * distXZ, distY, pz + cosY * distXZ);
+    const desiredTarget = new THREE.Vector3(px, 0.7, pz - lookAhead);
+    const desiredPos = new THREE.Vector3(px, distY, pz + distXZ);
 
     if (camSnapNeeded) {
       camTarget.copy(desiredTarget);
@@ -1132,7 +1442,7 @@ async function bootstrap(): Promise<void> {
     camera.position.copy(camPos);
     camera.lookAt(camTarget);
 
-    if (!joinOverlayEl && !activeIntro && !activeOnboarding) {
+    if (!joinOverlayEl && !activeIntro && !activeOnboarding && !tutorialOverlayEl) {
       renderer.render(scene, camera);
     }
   };
@@ -1144,6 +1454,11 @@ bootstrap().catch((err) => {
   console.error(err);
   const app = document.getElementById('app');
   if (app) {
-    app.innerHTML = `<pre style="padding:20px;color:#fca5a5;">${String(err)}</pre>`;
+    const msg = formatActionableError(
+      err instanceof Error ? err.message : 'The game could not load.',
+      'Check your connection and tap Reload.'
+    );
+    app.innerHTML = `<div class="pg-error-screen" role="alert"><div class="pg-error-card"><h2>Could not load PokeGrid</h2><p>${msg}</p><div class="pg-error-actions"><button type="button" class="fr-cmd-btn primary pg-tap-target" id="pg-boot-reload">Reload</button></div></div></div>`;
+    app.querySelector('#pg-boot-reload')?.addEventListener('click', () => window.location.reload());
   }
 });

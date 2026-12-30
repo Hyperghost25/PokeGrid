@@ -3,6 +3,7 @@ import {
   type ClientMessage,
   type ClientPvpAction,
   type EventConfig,
+  type LeagueTeamPick,
   type PlayerBadge,
 } from '../shared/protocol.ts';
 import type { FireRedDatabase, MonInstance } from '../client/src/data/fireredTypes.ts';
@@ -179,6 +180,19 @@ export function validateClientMessage(raw: string | Buffer | ArrayBuffer | Buffe
       }
       return { ok: true, msg: { type: 'pvp_reply', challengeId: parsed.challengeId, accept: parsed.accept } };
 
+    case 'pvp_team': {
+      if (
+        !isNonEmptyString(parsed.matchId, 64) ||
+        !Array.isArray(parsed.partyIdx) ||
+        parsed.partyIdx.length < 1 ||
+        parsed.partyIdx.length > 3 ||
+        !parsed.partyIdx.every((idx) => isIntInRange(idx, 0, 5))
+      ) {
+        return { ok: false, reason: 'invalid_pvp_team' };
+      }
+      return { ok: true, msg: { type: 'pvp_team', matchId: parsed.matchId, partyIdx: parsed.partyIdx } };
+    }
+
     case 'pvp_action': {
       const action = parsePvpAction(parsed.action);
       if (!isNonEmptyString(parsed.matchId, 64) || !isIntInRange(parsed.turn, 1, 10_000) || !action) {
@@ -201,9 +215,27 @@ export function validateClientMessage(raw: string | Buffer | ArrayBuffer | Buffe
       return { ok: true, msg: { type: 'league_checkin', code: parsed.code.trim() } };
 
     case 'league_team': {
+      if (Array.isArray(parsed.picks)) {
+        if (parsed.picks.length < 1 || parsed.picks.length > 3) {
+          return { ok: false, reason: 'invalid_league_team' };
+        }
+        const picks: LeagueTeamPick[] = [];
+        for (const item of parsed.picks) {
+          if (!isPlainObject(item)) return { ok: false, reason: 'invalid_league_team' };
+          if (item.source === 'party' && isIntInRange(item.idx, 0, 5)) {
+            picks.push({ source: 'party', idx: item.idx });
+          } else if (item.source === 'box' && isIntInRange(item.idx, 0, 59)) {
+            picks.push({ source: 'box', idx: item.idx });
+          } else {
+            return { ok: false, reason: 'invalid_league_team' };
+          }
+        }
+        return { ok: true, msg: { type: 'league_team', picks } };
+      }
       if (
         !Array.isArray(parsed.partyIdx) ||
-        parsed.partyIdx.length !== 3 ||
+        parsed.partyIdx.length < 1 ||
+        parsed.partyIdx.length > 3 ||
         !parsed.partyIdx.every((idx) => isIntInRange(idx, 0, 5))
       ) {
         return { ok: false, reason: 'invalid_league_team' };
@@ -212,7 +244,28 @@ export function validateClientMessage(raw: string | Buffer | ArrayBuffer | Buffe
         ok: true,
         msg: {
           type: 'league_team',
-          partyIdx: [parsed.partyIdx[0], parsed.partyIdx[1], parsed.partyIdx[2]],
+          partyIdx: [...parsed.partyIdx],
+        },
+      };
+    }
+
+    case 'tutorial_action': {
+      const allowed = new Set([
+        'pick_starter',
+        'complete_walk',
+        'complete_catch',
+        'complete_trainer',
+        'agree_safety',
+        'ack_release',
+      ]);
+      if (typeof parsed.action !== 'string' || !allowed.has(parsed.action)) {
+        return { ok: false, reason: 'invalid_tutorial_action' };
+      }
+      return {
+        ok: true,
+        msg: {
+          type: 'tutorial_action',
+          action: parsed.action as Extract<ClientMessage, { type: 'tutorial_action' }>['action'],
         },
       };
     }

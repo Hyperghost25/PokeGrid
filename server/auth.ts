@@ -126,7 +126,8 @@ export function joinWithEventCode(
   ip: string,
   rawCode: unknown,
   rawName: unknown,
-  startPos: PlayerPos
+  startPos: PlayerPos,
+  options?: { lateJoiner?: boolean; tutorialStep?: number }
 ): JoinResult {
   const code = normalizeEventCode(rawCode);
   const limit = rateLimiter.check(ip, code);
@@ -194,7 +195,10 @@ export function joinWithEventCode(
     pos: { ...startPos },
     mode: 'manual',
     cooldowns: {},
-    tutorialStep: 0,
+    tutorialStep: options?.tutorialStep ?? 1,
+    tutorialRewardsClaimed: [],
+    lateJoiner: Boolean(options?.lateJoiner),
+    safetyAgreedAt: null,
     lastSeen: now,
   };
 

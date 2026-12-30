@@ -10,7 +10,7 @@ import {
   rollZoneEncounter,
   type EncounterOffer,
 } from './core/encounters';
-import { getExpForLevel, getExpProgressPct } from './core/stats';
+import { getExpForLevel, getExpProgressPct, getAuthenticTypeEffectiveness } from './core/stats';
 import { FireRedEngine, type MonInstance } from './engine/fireredEngine';
 import type { BakedCharacterOutput } from './spriteBaker';
 import {
@@ -27,6 +27,7 @@ import {
   type BuildingSpec,
   type Direction,
   type NpcSpec,
+  type WorldData,
 } from './types';
 import { AnimationQueue, type Scheduler } from './presentation/animationQueue';
 import { BattleStageRenderer } from './presentation/battleRenderer';
@@ -43,16 +44,25 @@ import {
   boxSwapModalHtml,
   gymEntryModalHtml,
   gymLossModalHtml,
+  helpModalHtml,
+  leagueModalHtml,
+  mapModalHtml,
+  menuModalHtml,
   moveLearnModalHtml,
   partyModalHtml,
   pcBoxModalHtml,
+  pvpMoveEffectivenessLabel,
+  pvpNearbyModalHtml,
+  pvpResultCardHtml,
+  pvpTeamSelectModalHtml,
   summaryModalHtml,
   trainerModalHtml,
   type SummaryPage,
 } from './presentation/hudTemplates';
 import { GameStore } from './core/gameStore';
-import type { BagInventory, BadgeInfo, GameState } from './core/gameState';
+import { createInitialGameState, type BagInventory, type BadgeInfo, type GameState } from './core/gameState';
 import { EVENT_CONFIG, getLevelCap } from './core/eventConfig';
+import { getInitialOnboardingParams } from './core/onboarding';
 import {
   GymTicketSync,
   findGymForBuilding,
@@ -68,6 +78,13 @@ import {
   type PreBattleMonSnapshot,
 } from './core/progression';
 import {
+  computeCampusMapPoints,
+  computeNextStep,
+  formatActionableError,
+  triggerGameStuckReset,
+  type NextStepResult,
+} from './core/playerHud';
+import {
   getPocketEntries as buildPocketEntries,
   itemDisplayName,
   type BagPocket,
@@ -75,7 +92,17 @@ import {
 } from './core/inventory';
 import { SaveSyncController } from './net/saveSync';
 import { localStorageAdapter, type StorageAdapter } from './storage/browserStorage';
-import type { EventConfig, GymConfig, GymLossHint } from '../../shared/protocol';
+import type { RemotePlayerState } from './net/mpClient';
+import type {
+  ClientPvpAction,
+  EventConfig,
+  GymConfig,
+  GymLossHint,
+  LeagueMyState,
+  LeaguePublicSnapshot,
+  LeagueTeamPick,
+  ServerMessage,
+} from '../../shared/protocol';
 
 export type { BagInventory, BadgeInfo } from './core/gameState';
 
@@ -86,6 +113,11 @@ export interface HudCallbacks {
   onInventoryChanged?: () => void;
   onOpenAdminFromCard?: () => void;
   onOpenCustomizer?: () => void;
+  onTogglePocketMode?: () => void;
+  isPocketModeActive?: () => boolean;
+  getGpsLabel?: () => string;
+  getEventCode?: () => string | null;
+  onDisconnectForReset?: () => void;
 }
 
 type PartyContext = 'overworld' | 'bag-item' | 'battle-switch';
@@ -99,7 +131,63 @@ type ActiveModal =
   | 'box-swap'
   | 'gym-entry'
   | 'gym-loss'
+  | 'pvp-nearby'
+  | 'pvp-team'
+  | 'league'
+  | 'menu'
+  | 'map'
+  | 'help'
   | null;
+
+interface LeagueSenders {
+  sendCheckin: (code: string) => void;
+  sendTeam: (picks: LeagueTeamPick[]) => void;
+  isOnline: () => boolean;
+}
+
+interface PvpSenders {
+  sendChallenge: (targetPlayerId: string) => void;
+  sendReply: (challengeId: string, accept: boolean) => void;
+  sendTeam: (matchId: string, partyIdx: number[]) => void;
+  sendAction: (matchId: string, turn: number, action: ClientPvpAction) => void;
+  sendSwitch: (matchId: string, partyIdx: number) => void;
+  isOnline: () => boolean;
+  getRemotePlayers: () => RemotePlayerState[];
+  getPlayerPos: () => { row: number; col: number };
+}
+
+interface ActivePvpBattleState {
+  matchId: string;
+  opponentName: string;
+  myTeam: MonInstance[];
+  activeIdx: number;
+  oppActive: MonInstance;
+  turn: number;
+  deadlineAt: number | null;
+  reconnectDeadlineAt: number | null;
+  paused: boolean;
+  statusBanner: string | null;
+  waiting: boolean;
+  animating: boolean;
+  needSwitch: boolean;
+  oppNeedsSwitch: boolean;
+  mode: 'moves' | 'switch';
+  confirmingForfeit: boolean;
+  weather: string;
+  message: string;
+  finished: boolean;
+}
+
+interface ActivePvpTeamSelectState {
+  matchId: string;
+  opponentName: string;
+  requiredCount: number;
+  team: MonInstance[];
+  battleLevel: number;
+  deadlineAt: number;
+  selected: number[];
+  waiting: boolean;
+}
 
 export class GameHud {
   private readonly layer: HTMLElement;
@@ -136,6 +224,9 @@ export class GameHud {
   private pendingBoxSwapIdx: number | null = null;
   private lastPlayerRow = 0;
   private lastPlayerCol = 0;
+  private lastPlayerFacing: Direction = 'down';
+  private mapWorld: Pick<WorldData, 'width' | 'height' | 'grid' | 'buildings' | 'gps'> | null = null;
+  private playerPoseGetter: (() => { row: number; col: number; facing: Direction; cameraYawRad: number }) | null = null;
 
   public get party(): MonInstance[] { return this.store.party; }
   public get bag(): BagInventory { return this.store.bag; }
@@ -178,9 +269,23 @@ export class GameHud {
   private wasmStage: WasmBattleStage | null = null;
   private wasmLoading = false;
   private wasmIsTrainerBattle = false;
+  private eventPaused = false;
+  private eventPauseReason: string | null = null;
+  private pendingBattleFinishedCb: ((outcome: BattleOutcome) => void) | null = null;
+  private pvpSenders: PvpSenders | null = null;
+  private pvpBattle: ActivePvpBattleState | null = null;
+  private pvpTeamSelect: ActivePvpTeamSelectState | null = null;
+  private pvpPendingChallengeId: string | null = null;
+  private pvpStatusText: string | null = null;
+  private pvpCountdownTimer: ReturnType<typeof setInterval> | null = null;
+  private leagueSenders: LeagueSenders | null = null;
+  private leagueSnapshot: LeaguePublicSnapshot | null = null;
+  private leagueMyState: LeagueMyState | null = null;
+  private leagueSelectedPicks: LeagueTeamPick[] = [];
+  private leagueStatusText: string | null = null;
 
   private get isBattleActive(): boolean {
-    return Boolean(this.wasmLoading || this.wasmStage || this.battleEnemy);
+    return Boolean(this.wasmLoading || this.wasmStage || this.battleEnemy || this.pvpBattle);
   }
 
   constructor(
@@ -211,33 +316,33 @@ export class GameHud {
     this.layer = document.createElement('div');
     this.layer.className = 'firered-hud-layer';
     this.layer.innerHTML = `
-      <div class="fr-zone-banner" id="fr-zone-banner">
-        <div class="fr-zone-title" id="fr-zone-title">RESIDENTIAL STREET</div>
-        <div class="fr-zone-sub" id="fr-zone-sub">GRID (102, 100) · DOWN</div>
+      <div class="fr-zone-banner" id="fr-zone-banner" style="display:none;">
+        <div class="fr-zone-title" id="fr-zone-title">CAMPUS</div>
+        <div class="fr-zone-sub" id="fr-zone-sub"></div>
       </div>
 
-      <div class="fr-mobile-dock" aria-label="Overworld Menu">
-        <button class="fr-icon-btn" id="fr-btn-party" title="Team Party">
-          <img src="/assets/ui/v2/ui_btn_party.png" alt="Team" />
+      <nav class="fr-mobile-dock" aria-label="Overworld Menu">
+        <button type="button" class="fr-icon-btn" id="fr-btn-party" aria-label="Team">
+          <img src="/assets/ui/v2/ui_btn_party.png" alt="" />
           <span>TEAM</span>
         </button>
-        <button class="fr-icon-btn" id="fr-btn-bag" title="Adventure Bag">
-          <img src="/assets/ui/v2/ui_btn_bag.png" alt="Bag" />
+        <button type="button" class="fr-icon-btn" id="fr-btn-bag" aria-label="Bag">
+          <img src="/assets/ui/v2/ui_btn_bag.png" alt="" />
           <span>BAG</span>
         </button>
-        <button class="fr-icon-btn" id="fr-btn-trainer" title="Trainer Card">
-          <img src="/assets/ui/v2/ui_btn_trainer.png" alt="Card" />
-          <span>CARD</span>
+        <button type="button" class="fr-icon-btn" id="fr-btn-map" aria-label="Map">
+          <img src="/assets/ui/v2/ui_btn_compass.png" alt="" />
+          <span>MAP</span>
         </button>
-        <button class="fr-icon-btn" id="fr-btn-compass" title="Paper Mario Spin / Gyro">
-          <img src="/assets/ui/v2/ui_btn_compass.png" alt="Spin" />
-          <span id="fr-compass-lbl">SPIN</span>
+        <button type="button" class="fr-icon-btn" id="fr-btn-pvp" aria-label="Nearby players">
+          <img src="/assets/ui/ui_badge_spark.png" alt="" />
+          <span>NEARBY</span>
         </button>
-        <button class="fr-icon-btn" id="fr-btn-pvp" title="Link Cable PVP Battle">
-          <img src="/assets/ui/ui_badge_spark.png" alt="PVP" />
-          <span>PVP</span>
+        <button type="button" class="fr-icon-btn" id="fr-btn-menu" aria-label="Menu">
+          <img src="/assets/ui/v2/ui_btn_trainer.png" alt="" />
+          <span>MENU</span>
         </button>
-      </div>
+      </nav>
 
       <div class="fr-dialogue-wrap" id="fr-dialogue-wrap">
         <div class="fr-dialogue-frame">
@@ -273,6 +378,19 @@ export class GameHud {
       onMoveHover: (idx) => {
         this.selectedMoveIdx = idx;
       },
+      onPvpSwitchClick: (partyIdx) => this.handlePvpSwitchClick(partyIdx),
+      onPvpModeChange: (mode) => this.handlePvpModeChange(mode),
+      onPvpForfeitRequest: () => {
+        if (!this.pvpBattle || this.pvpBattle.finished) return;
+        this.pvpBattle.confirmingForfeit = true;
+        this.renderPvpBottomPanel();
+      },
+      onPvpForfeitCancel: () => {
+        if (!this.pvpBattle) return;
+        this.pvpBattle.confirmingForfeit = false;
+        this.renderPvpBottomPanel();
+      },
+      onPvpForfeitConfirm: () => this.handlePvpForfeitConfirm(),
     });
     void this.getWasmEngine().catch(() => {});
     if (typeof window !== 'undefined') {
@@ -288,16 +406,20 @@ export class GameHud {
       this.sound.playSfx('ui_confirm');
       this.openBag(false);
     });
-    this.layer.querySelector('#fr-btn-trainer')!.addEventListener('click', () => {
+    this.layer.querySelector('#fr-btn-map')!.addEventListener('click', () => {
       this.sound.playSfx('ui_confirm');
-      this.openModal('trainer');
+      this.openMapPanel();
     });
     this.layer.querySelector('#fr-btn-pvp')!.addEventListener('click', () => {
       this.sound.playSfx('ui_confirm');
-      this.openPvpLobby();
+      this.openPvpPanel();
+    });
+    this.layer.querySelector('#fr-btn-menu')!.addEventListener('click', () => {
+      this.sound.playSfx('ui_confirm');
+      this.openMenuPanel();
     });
     this.modalOverlay.addEventListener('click', (e) => {
-      if (e.target === this.modalOverlay && !this.forcedBattleSwitch) {
+      if (e.target === this.modalOverlay && !this.forcedBattleSwitch && this.activeModal !== 'pvp-team') {
         this.closeModal();
       }
     });
@@ -312,6 +434,37 @@ export class GameHud {
     this.encounters.setConfig(config);
   }
 
+  public getEventConfig(): EventConfig {
+    return this.eventConfig;
+  }
+
+  public setEventPaused(paused: boolean, reason: string | null = null): void {
+    this.eventPaused = paused;
+    this.eventPauseReason = paused ? reason : null;
+  }
+
+  public resetNewGameForOnboarding(profile: TrainerProfile, lateJoiner: boolean): void {
+    const params = getInitialOnboardingParams(lateJoiner, this.eventConfig);
+    const fresh = createInitialGameState(profile, this.engine.db, this.engine.rng, params);
+    this.store.hydrate(fresh);
+    this.commitSave();
+    this.callbacks.onInventoryChanged?.();
+  }
+
+  public handleBadgeRevoked(msg: {
+    gymId: string;
+    badgeId: string;
+    total: number;
+    qualified: boolean;
+  }): void {
+    const badge = this.badges.find((b) => b.id === msg.badgeId || b.id === msg.gymId);
+    if (badge) badge.earned = false;
+    this.commitSave();
+    this.callbacks.onInventoryChanged?.();
+    this.callbacks.onToast(`Badge updated by organiser (${msg.total} badges).`, 2800);
+    if (this.activeModal === 'trainer') this.renderModal();
+  }
+
   public setGymSenders(
     sendEnter: (code: string) => void,
     sendResult: (ticketId: string, won: boolean) => void,
@@ -320,6 +473,43 @@ export class GameHud {
     this.gymEnterSender = sendEnter;
     this.gymResultSender = sendResult;
     this.gymOnlineChecker = isOnline;
+  }
+
+  public setPvpSenders(senders: PvpSenders): void {
+    this.pvpSenders = senders;
+  }
+
+  public setLeagueSenders(senders: LeagueSenders): void {
+    this.leagueSenders = senders;
+  }
+
+  public openLeaguePanel(): void {
+    if (this.isBattleActive) return;
+    this.closeDialogue();
+    this.leagueStatusText = null;
+    this.activeModal = 'league';
+    this.modalOverlay.classList.add('visible');
+    this.renderModal();
+    this.startPvpCountdownTimer();
+  }
+
+  public handleLeagueUpdate(msg: {
+    bracket: LeaguePublicSnapshot;
+    myMatch: LeagueMyState;
+    roundEndsAt: number | null;
+  }): void {
+    const prevNotice = this.leagueMyState?.notice ?? null;
+    this.leagueSnapshot = msg.bracket;
+    this.leagueMyState = msg.myMatch;
+    if (msg.myMatch.teamLocked || msg.bracket.phase !== 'team_select') {
+      this.leagueSelectedPicks = [];
+    }
+    if (msg.myMatch.notice && msg.myMatch.notice !== prevNotice) {
+      this.callbacks.onToast(msg.myMatch.notice, 3800);
+    }
+    if (this.activeModal === 'league') {
+      this.renderModal();
+    }
   }
 
   public setServerClockOffset(serverNow: number): void {
@@ -488,8 +678,9 @@ export class GameHud {
     const wrap = this.modalBody.querySelector<HTMLElement>('#pg-gym-qr-wrap');
     const video = this.modalBody.querySelector<HTMLVideoElement>('#pg-gym-qr-video');
     if (!wrap || !video) return;
+    if (errEl) errEl.textContent = '';
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      if (errEl) errEl.textContent = 'Camera unavailable on this device — type the printed gym code below.';
+      if (errEl) errEl.textContent = 'Camera is unavailable on this device, so type the printed gym code below.';
       return;
     }
     if (errEl) errEl.textContent = '';
@@ -529,7 +720,7 @@ export class GameHud {
         this.qrRafId = requestAnimationFrame(scanFrame);
       })
       .catch(() => {
-        if (errEl) errEl.textContent = 'Camera permission denied — type the printed gym code below.';
+        if (errEl) errEl.textContent = 'Camera permission was blocked, so type the printed gym code below.';
       });
   }
 
@@ -537,12 +728,12 @@ export class GameHud {
     const code = parseGymQrPayload(rawCode);
     const errEl = this.modalBody.querySelector('#pg-gym-error');
     if (!code) {
-      if (errEl) errEl.textContent = 'Enter a valid gym code.';
+      if (errEl) errEl.textContent = 'That gym code is not valid, so enter the code on the gym poster.';
       return;
     }
     const online = this.gymOnlineChecker ? this.gymOnlineChecker() : false;
     if (!online || !this.gymEnterSender) {
-      if (errEl) errEl.textContent = 'You must be online to enter a gym.';
+      if (errEl) errEl.textContent = 'You are offline, so wait to reconnect before entering a gym.';
       return;
     }
     if (errEl) errEl.textContent = '';
@@ -628,7 +819,7 @@ export class GameHud {
   public tickEncounters(nowMs = Date.now()): void {
     if (this.encounters.tick(nowMs)) {
       this.callbacks.onEncounterOfferChanged?.(null);
-      this.callbacks.onToast('The wild creature slipped away...', 1800);
+      this.callbacks.onToast('The wild creature slipped away, so keep walking near tall grass.', 2200);
     }
   }
 
@@ -637,7 +828,7 @@ export class GameHud {
     const offer = this.encounters.acceptPendingOffer(nowMs);
     this.callbacks.onEncounterOfferChanged?.(null);
     if (!offer) {
-      this.callbacks.onToast('Nothing is there anymore...', 1600);
+      this.callbacks.onToast('That wild creature is gone, so keep walking near tall grass.', 2000);
       return false;
     }
     this.startWildEncounter(offer.species, offer.level, offer.terrain, offer.moves);
@@ -698,44 +889,481 @@ export class GameHud {
     this.saveSync.onSaveRejected();
   }
 
-  public openPvpLobby(): void {
+  public openPvpPanel(): void {
     if (this.isBattleActive) return;
-    this.activeModal = null;
-    this.modalWindow.className = 'fr-modal-window';
+    this.closeDialogue();
+    this.pvpStatusText = null;
+    this.activeModal = 'pvp-nearby';
     this.modalOverlay.classList.add('visible');
-
-    const partyPills = this.party
-      .map((m) => `<span class="pg-pvp-mon-chip">${m.name} Lv${m.level}</span>`)
-      .join('');
-
-    this.modalBody.innerHTML = `
-      <div class="pg-pvp-lobby">
-        <div class="pg-pvp-head">
-          <strong>LINK CABLE PVP ARENA</strong>
-          <button type="button" class="fr-cmd-btn" id="pg-pvp-close">CLOSE</button>
-        </div>
-        <div class="pg-pvp-sub">PvP battles now run authoritatively on the game server (wired in Step 6).</div>
-        <div class="pg-pvp-party-strip">${partyPills}</div>
-        <div class="pg-pvp-status" id="pg-pvp-status">Ready once server PvP is enabled in Step 6.</div>
-      </div>
-    `;
-
-    this.modalBody.querySelector('#pg-pvp-close')?.addEventListener('click', () => this.closeModal());
+    this.renderModal();
   }
 
-  public joinPvpRoom(_roomCode: string): void {
-    this.openPvpLobby();
+  public handleRemotePlayersChanged(): void {
+    if (this.activeModal === 'pvp-nearby') {
+      this.renderModal();
+    }
   }
 
-  public bindCompassAction(handler: () => void): void {
-    this.layer.querySelector('#fr-btn-compass')!.addEventListener('click', handler);
+  public handlePvpInvite(fromName: string, challengeId: string, expiresAt?: number): void {
+    if (this.isBattleActive) {
+      this.pvpSenders?.sendReply(challengeId, false);
+      return;
+    }
+    this.pvpPendingChallengeId = challengeId;
+    const remSec = expiresAt ? Math.max(1, Math.ceil((expiresAt - this.getServerNow()) / 1000)) : 20;
+    this.showDialogue(`${fromName} challenged you to a Lv.30 PvP Battle! (${remSec}s to accept)`, [
+      {
+        label: 'Accept Duel!',
+        primary: true,
+        onClick: () => {
+          this.pvpPendingChallengeId = null;
+          this.closeDialogue();
+          this.pvpSenders?.sendReply(challengeId, true);
+        },
+      },
+      {
+        label: 'Decline',
+        onClick: () => {
+          this.pvpPendingChallengeId = null;
+          this.closeDialogue();
+          this.pvpSenders?.sendReply(challengeId, false);
+        },
+      },
+    ]);
   }
 
-  public setCompassActive(active: boolean, label?: string): void {
-    const btn = this.layer.querySelector('#fr-btn-compass')!;
-    btn.classList.toggle('active', active);
-    const lbl = this.layer.querySelector('#fr-compass-lbl')!;
-    lbl.textContent = label ?? (active ? 'SPIN ON' : 'SPIN');
+  private clearPvpCountdownTimer(): void {
+    if (this.pvpCountdownTimer !== null) {
+      clearInterval(this.pvpCountdownTimer);
+      this.pvpCountdownTimer = null;
+    }
+  }
+
+  private startPvpCountdownTimer(): void {
+    this.clearPvpCountdownTimer();
+    this.pvpCountdownTimer = setInterval(() => {
+      const nowMs = this.getServerNow();
+      if (this.activeModal === 'pvp-team' && this.pvpTeamSelect) {
+        const el = this.modalBody.querySelector('.pg-pvp-timer');
+        if (el) el.textContent = `${Math.max(0, Math.ceil((this.pvpTeamSelect.deadlineAt - nowMs) / 1000))}s`;
+        return;
+      }
+      if (this.activeModal === 'league' && this.leagueSnapshot) {
+        const el = this.modalBody.querySelector('.pg-league-timer');
+        if (el) {
+          if (this.leagueSnapshot.paused) {
+            el.textContent = 'PAUSED';
+          } else if (this.leagueSnapshot.roundEndsAt === null) {
+            el.textContent = '--:--';
+          } else {
+            const sec = Math.max(0, Math.ceil((this.leagueSnapshot.roundEndsAt - nowMs) / 1000));
+            el.textContent = `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
+          }
+        }
+        return;
+      }
+      if (this.pvpBattle && !this.pvpBattle.finished) {
+        const target = this.pvpBattle.paused ? this.pvpBattle.reconnectDeadlineAt : this.pvpBattle.deadlineAt;
+        const sec = target ? Math.max(0, Math.ceil((target - nowMs) / 1000)) : 0;
+        this.battleRenderer.updatePvpCountdown(sec);
+      }
+    }, 250);
+  }
+
+  public handlePvpTeamSelect(msg: Extract<ServerMessage, { type: 'pvp_team_select' }>): void {
+    this.pvpPendingChallengeId = null;
+    this.closeDialogue();
+    this.pvpTeamSelect = {
+      matchId: msg.matchId,
+      opponentName: msg.opponentName,
+      requiredCount: msg.requiredCount,
+      team: msg.team as MonInstance[],
+      battleLevel: msg.battleLevel,
+      deadlineAt: msg.deadlineAt,
+      selected: [],
+      waiting: Boolean(msg.waitingForOpponent),
+    };
+    this.activeModal = 'pvp-team';
+    this.modalOverlay.classList.add('visible');
+    this.renderModal();
+    this.startPvpCountdownTimer();
+  }
+
+  public handlePvpMatchStart(msg: Extract<ServerMessage, { type: 'match_start' }>): void {
+    this.pvpPendingChallengeId = null;
+    this.pvpTeamSelect = null;
+    this.closeDialogue();
+    this.closeModal();
+
+    const myTeam = msg.myTeam as MonInstance[];
+    const activeIdx = msg.activeIdx ?? 0;
+    const myActive = myTeam[activeIdx] ?? myTeam[0];
+    const oppActive = msg.oppActive as MonInstance;
+    if (!myActive || !oppActive) return;
+
+    const statusBanner = msg.opponentDisconnected
+      ? 'Opponent disconnected — waiting up to 60s to reconnect...'
+      : msg.waitingForOpponent
+        ? 'Waiting for opponent...'
+        : msg.oppNeedsSwitch && !msg.myNeedsSwitch
+          ? 'Waiting for opponent to send out a Pokémon...'
+          : null;
+
+    this.pvpBattle = {
+      matchId: msg.matchId,
+      opponentName: msg.oppName ?? 'Opponent',
+      myTeam,
+      activeIdx,
+      oppActive,
+      turn: msg.turn ?? 1,
+      deadlineAt: msg.deadlineAt ?? null,
+      reconnectDeadlineAt: msg.reconnectDeadlineAt ?? null,
+      paused: Boolean(msg.opponentDisconnected),
+      statusBanner,
+      waiting: Boolean(msg.waitingForOpponent || (msg.oppNeedsSwitch && !msg.myNeedsSwitch)),
+      animating: false,
+      needSwitch: Boolean(msg.myNeedsSwitch),
+      oppNeedsSwitch: Boolean(msg.oppNeedsSwitch),
+      mode: msg.myNeedsSwitch ? 'switch' : 'moves',
+      confirmingForfeit: false,
+      weather: msg.weather ?? 'none',
+      message: msg.myNeedsSwitch ? 'Choose your next Pokémon!' : `What will ${myActive.name} do?`,
+      finished: false,
+    };
+
+    this.sound.wasmAudio.pauseForBattle();
+    this.saveSync.setInBattle(true);
+    this.callbacks.onBattleStateChanged(true);
+    this.battleOverlay.classList.add('visible');
+
+    this.battleRenderer.mountStage(
+      oppActive,
+      myActive,
+      false,
+      'building',
+      this.trainerProfile.gender,
+      msg.resumed
+        ? `Resumed match vs ${this.pvpBattle.opponentName}!`
+        : `${this.pvpBattle.opponentName} sent out ${oppActive.name}!`
+    );
+    this.battleRenderer.syncMonReadout('player', myActive);
+    this.battleRenderer.syncMonReadout('enemy', oppActive);
+    this.renderPvpBottomPanel();
+    this.startPvpCountdownTimer();
+  }
+
+  public async handlePvpTurnResult(msg: Extract<ServerMessage, { type: 'turn_result' }>): Promise<void> {
+    const pb = this.pvpBattle;
+    if (!pb || pb.matchId !== msg.matchId) return;
+
+    pb.animating = true;
+    pb.waiting = false;
+    pb.confirmingForfeit = false;
+    pb.statusBanner = null;
+    this.renderPvpBottomPanel();
+
+    const seq =
+      msg.visualEvents && msg.visualEvents.length > 0
+        ? msg.visualEvents
+        : msg.events.map((text) => ({ type: 'message' as const, text }));
+    if (seq.length > 0) {
+      await this.battleRenderer.playSequence(seq);
+    }
+    if (!this.pvpBattle || this.pvpBattle.matchId !== msg.matchId) return;
+
+    pb.animating = false;
+    if (Array.isArray(msg.myTeam)) pb.myTeam = msg.myTeam as MonInstance[];
+    if (typeof msg.activeIdx === 'number') pb.activeIdx = msg.activeIdx;
+    const myActive = (msg.myActive as MonInstance | undefined) ?? pb.myTeam[pb.activeIdx];
+    const oppActive = msg.oppActive as MonInstance;
+    if (myActive && pb.myTeam[pb.activeIdx]) pb.myTeam[pb.activeIdx] = myActive;
+    if (oppActive) pb.oppActive = oppActive;
+    if (msg.weather) pb.weather = msg.weather;
+
+    if (myActive) this.battleRenderer.syncMonReadout('player', myActive);
+    if (oppActive) this.battleRenderer.syncMonReadout('enemy', oppActive);
+
+    if (msg.winner !== null) {
+      pb.finished = true;
+      this.clearPvpCountdownTimer();
+      this.showPvpResultScreen(msg.winner, pb.opponentName, msg.events, msg.reason);
+      return;
+    }
+
+    pb.turn = msg.nextTurn ?? msg.turn + 1;
+    pb.deadlineAt = msg.deadlineAt ?? null;
+    pb.needSwitch = msg.needSwitch;
+    pb.oppNeedsSwitch = Boolean(msg.oppNeedsSwitch);
+    pb.mode = pb.needSwitch ? 'switch' : 'moves';
+    pb.waiting = !pb.needSwitch && pb.oppNeedsSwitch;
+    pb.statusBanner = pb.waiting ? 'Waiting for opponent to send out a Pokémon...' : null;
+    pb.message = pb.needSwitch
+      ? 'Choose your next Pokémon!'
+      : myActive
+        ? `What will ${myActive.name} do?`
+        : 'Choose your move!';
+    this.renderPvpBottomPanel();
+  }
+
+  public async handlePvpSwitchUpdate(msg: Extract<ServerMessage, { type: 'pvp_switch_update' }>): Promise<void> {
+    const pb = this.pvpBattle;
+    if (!pb || pb.matchId !== msg.matchId) return;
+
+    pb.animating = true;
+    this.renderPvpBottomPanel();
+
+    const seq =
+      msg.visualEvents && msg.visualEvents.length > 0
+        ? msg.visualEvents
+        : msg.events.map((text) => ({ type: 'message' as const, text }));
+    if (seq.length > 0) {
+      await this.battleRenderer.playSequence(seq);
+    }
+    if (!this.pvpBattle || this.pvpBattle.matchId !== msg.matchId) return;
+
+    pb.animating = false;
+    pb.myTeam = msg.myTeam as MonInstance[];
+    pb.activeIdx = msg.activeIdx;
+    pb.oppActive = msg.oppActive as MonInstance;
+    pb.needSwitch = msg.myNeedsSwitch;
+    pb.oppNeedsSwitch = msg.oppNeedsSwitch;
+    pb.turn = msg.turn;
+    pb.deadlineAt = msg.deadlineAt;
+    const myActive = pb.myTeam[pb.activeIdx];
+    if (myActive) this.battleRenderer.syncMonReadout('player', myActive);
+    this.battleRenderer.syncMonReadout('enemy', pb.oppActive);
+
+    if (msg.winner) {
+      pb.finished = true;
+      this.clearPvpCountdownTimer();
+      this.showPvpResultScreen(msg.winner, pb.opponentName, msg.events);
+      return;
+    }
+
+    pb.mode = pb.needSwitch ? 'switch' : 'moves';
+    pb.waiting = !pb.needSwitch && pb.oppNeedsSwitch;
+    pb.statusBanner = pb.waiting ? 'Waiting for opponent to send out a Pokémon...' : null;
+    pb.message = pb.needSwitch
+      ? 'Choose your next Pokémon!'
+      : myActive
+        ? `What will ${myActive.name} do?`
+        : 'Choose your move!';
+    this.renderPvpBottomPanel();
+  }
+
+  public handlePvpState(msg: Extract<ServerMessage, { type: 'pvp_state' }>): void {
+    if (msg.status === 'cancelled') {
+      if (this.pvpPendingChallengeId === msg.matchId) {
+        this.pvpPendingChallengeId = null;
+        this.closeDialogue();
+      }
+      if (this.pvpTeamSelect?.matchId === msg.matchId) {
+        this.pvpTeamSelect = null;
+        this.clearPvpCountdownTimer();
+        if (this.activeModal === 'pvp-team') this.closeModal();
+      }
+      if (this.activeModal === 'pvp-nearby') {
+        this.pvpStatusText = msg.text ?? 'Challenge cancelled.';
+        this.renderModal();
+      } else if (msg.text) {
+        this.callbacks.onToast(msg.text, 2600);
+      }
+      return;
+    }
+
+    if (msg.status === 'waiting_opponent') {
+      if (this.pvpTeamSelect?.matchId === msg.matchId) {
+        this.pvpTeamSelect.waiting = true;
+        this.renderModal();
+        return;
+      }
+      if (this.activeModal === 'pvp-nearby') {
+        this.pvpStatusText = msg.text ?? 'Waiting for opponent...';
+        this.renderModal();
+        return;
+      }
+      if (msg.text) this.callbacks.onToast(msg.text, 2400);
+      return;
+    }
+
+    const pb = this.pvpBattle;
+    if (!pb || pb.matchId !== msg.matchId) return;
+
+    if (msg.status === 'action_accepted') {
+      pb.waiting = true;
+      pb.confirmingForfeit = false;
+      pb.statusBanner = msg.text ?? 'Waiting for opponent...';
+      this.renderPvpBottomPanel();
+    } else if (msg.status === 'paused') {
+      pb.paused = true;
+      pb.reconnectDeadlineAt = msg.reconnectDeadlineAt ?? null;
+      pb.statusBanner = msg.text ?? 'Opponent disconnected. Waiting to reconnect...';
+      this.renderPvpBottomPanel();
+    } else if (msg.status === 'resumed') {
+      pb.paused = false;
+      pb.reconnectDeadlineAt = null;
+      pb.deadlineAt = msg.deadlineAt ?? pb.deadlineAt;
+      pb.statusBanner = pb.waiting ? 'Waiting for opponent...' : null;
+      this.renderPvpBottomPanel();
+    }
+  }
+
+  private renderPvpBottomPanel(): void {
+    const pb = this.pvpBattle;
+    if (!pb || pb.finished) return;
+    const myActive = pb.myTeam[pb.activeIdx] ?? pb.myTeam[0];
+    if (!myActive) return;
+    const nowMs = this.getServerNow();
+    const target = pb.paused ? pb.reconnectDeadlineAt : pb.deadlineAt;
+    const countdownSec = target ? Math.max(0, Math.ceil((target - nowMs) / 1000)) : 0;
+    const effectivenessHints = myActive.moves.map((mv) => {
+      const mult = getAuthenticTypeEffectiveness(
+        this.engine.db.typeChart,
+        mv.type,
+        pb.oppActive.types,
+        pb.oppActive.ability
+      );
+      return pvpMoveEffectivenessLabel(mult, mv.power);
+    });
+    const disabled = pb.animating || pb.paused || pb.waiting;
+    this.battleRenderer.updateBottomPanel('busy', pb.message, myActive.moves, myActive.name, 0, {
+      turn: pb.turn,
+      countdownSec,
+      message: pb.message,
+      moves: myActive.moves,
+      effectivenessHints,
+      team: pb.myTeam,
+      activeIdx: pb.activeIdx,
+      mode: pb.needSwitch ? 'switch' : pb.mode,
+      forcedSwitch: pb.needSwitch,
+      waiting: pb.waiting,
+      disabled,
+      confirmingForfeit: pb.confirmingForfeit,
+      statusBanner: pb.statusBanner,
+      weather: pb.weather,
+    });
+  }
+
+  private showPvpResultScreen(
+    winner: 'me' | 'peer' | 'draw',
+    opponentName: string,
+    events: string[],
+    reason?: string
+  ): void {
+    this.battleOverlay.insertAdjacentHTML(
+      'beforeend',
+      pvpResultCardHtml({ winner, opponentName, events, reason })
+    );
+    this.battleOverlay.querySelector('#pg-pvp-result-close')?.addEventListener('click', () => {
+      this.closePvpBattle();
+    });
+  }
+
+  private closePvpBattle(): void {
+    this.clearPvpCountdownTimer();
+    this.pvpBattle = null;
+    this.battleRenderer.cancelAnimations();
+    this.battleOverlay.classList.remove('visible');
+    this.battleOverlay.innerHTML = '';
+    this.sound.wasmAudio.resumeAfterBattle();
+    this.saveSync.setInBattle(false);
+    this.callbacks.onBattleStateChanged(false);
+  }
+
+  private handlePvpSwitchClick(partyIdx: number): void {
+    const pb = this.pvpBattle;
+    if (!pb || pb.finished || pb.animating || pb.paused || pb.waiting) return;
+    if (pb.needSwitch) {
+      pb.waiting = true;
+      pb.statusBanner = 'Waiting for opponent...';
+      this.renderPvpBottomPanel();
+      this.pvpSenders?.sendSwitch(pb.matchId, partyIdx);
+      return;
+    }
+    pb.waiting = true;
+    pb.statusBanner = 'Waiting for opponent...';
+    this.renderPvpBottomPanel();
+    this.pvpSenders?.sendAction(pb.matchId, pb.turn, { kind: 'switch', partyIdx });
+  }
+
+  private handlePvpModeChange(mode: 'moves' | 'switch'): void {
+    const pb = this.pvpBattle;
+    if (!pb || pb.finished || pb.animating || pb.paused || pb.waiting || pb.needSwitch) return;
+    pb.mode = mode;
+    this.renderPvpBottomPanel();
+  }
+
+  private handlePvpForfeitConfirm(): void {
+    const pb = this.pvpBattle;
+    if (!pb || pb.finished) return;
+    pb.confirmingForfeit = false;
+    pb.waiting = true;
+    pb.statusBanner = 'Forfeiting...';
+    this.renderPvpBottomPanel();
+    this.pvpSenders?.sendAction(pb.matchId, pb.turn, { kind: 'forfeit' });
+  }
+
+  public setMapWorld(
+    world: Pick<WorldData, 'width' | 'height' | 'grid' | 'buildings' | 'gps'>,
+    getPose: () => { row: number; col: number; facing: Direction; cameraYawRad: number }
+  ): void {
+    this.mapWorld = world;
+    this.playerPoseGetter = getPose;
+  }
+
+  public getServerNowMs(): number {
+    return this.getServerNow();
+  }
+
+  public getEarnedBadgeCount(): number {
+    return this.badges.filter((b) => b.earned).length;
+  }
+
+  public getNextStep(): NextStepResult {
+    const pose = this.playerPoseGetter?.() ?? {
+      row: this.lastPlayerRow,
+      col: this.lastPlayerCol,
+      facing: this.lastPlayerFacing,
+      cameraYawRad: 0,
+    };
+    return computeNextStep({
+      party: this.party,
+      bag: this.bag,
+      badges: this.badges,
+      badgesRequired: this.eventConfig.badgesRequired ?? 4,
+      gyms: this.eventConfig.gyms,
+      buildings: this.mapWorld?.buildings ?? [],
+      row: pose.row,
+      col: pose.col,
+      metersPerTile: this.mapWorld?.gps?.metersPerTile ?? 3,
+      cameraYawRad: pose.cameraYawRad,
+      cooldowns: this.gymCooldowns,
+      nowMs: this.getServerNow(),
+    });
+  }
+
+  public openMenuPanel(): void {
+    if (this.isBattleActive) return;
+    this.closeDialogue();
+    this.activeModal = 'menu';
+    this.modalOverlay.classList.add('visible');
+    this.renderModal();
+  }
+
+  public openMapPanel(): void {
+    if (this.isBattleActive) return;
+    this.closeDialogue();
+    this.activeModal = 'map';
+    this.modalOverlay.classList.add('visible');
+    this.renderModal();
+  }
+
+  public openHelpPanel(): void {
+    if (this.isBattleActive) return;
+    this.closeDialogue();
+    this.activeModal = 'help';
+    this.modalOverlay.classList.add('visible');
+    this.renderModal();
   }
 
   public setDockVisible(visible: boolean): void {
@@ -744,9 +1372,14 @@ export class GameHud {
   }
 
   public updateZoneBanner(zoneName: string, row: number, col: number, facing: Direction): void {
+    this.lastPlayerRow = row;
+    this.lastPlayerCol = col;
+    this.lastPlayerFacing = facing;
     this.zoneTitleEl.textContent = zoneName.toUpperCase();
-    const repelTag = this.store.repelSteps > 0 ? ` · REPEL ${this.store.repelSteps}` : '';
-    this.zoneSubEl.textContent = `GRID (${row}, ${col}) · ${facing.toUpperCase()}${repelTag}`;
+    this.zoneSubEl.textContent = this.store.repelSteps > 0 ? `REPEL ${this.store.repelSteps}` : '';
+    if (this.activeModal === 'map') {
+      this.renderModal();
+    }
   }
 
   /** Plays the canonical FireRed overworld track for the current surface. */
@@ -1004,10 +1637,14 @@ export class GameHud {
 
   public closeModal(): void {
     this.stopQrScan();
+    const wasLeague = this.activeModal === 'league';
     this.activeModal = null;
     this.pendingItemSlug = null;
     this.partyReturnToBag = false;
     this.forcedBattleSwitch = false;
+    if (wasLeague && !this.pvpBattle && !this.pvpTeamSelect) {
+      this.clearPvpCountdownTimer();
+    }
     this.modalWindow.className = 'fr-modal-window';
     this.modalOverlay.classList.remove('visible');
   }
@@ -1543,6 +2180,211 @@ export class GameHud {
       return;
     }
 
+    if (this.activeModal === 'pvp-nearby') {
+      const isOnline = this.pvpSenders?.isOnline() ?? false;
+      const radius = this.eventConfig.pvpChallengeRadiusTiles ?? 3;
+      const pos = this.pvpSenders?.getPlayerPos() ?? { row: this.lastPlayerRow, col: this.lastPlayerCol };
+      const nearby = (this.pvpSenders?.getRemotePlayers() ?? [])
+        .map((rp) => {
+          const distTiles = Math.max(Math.abs(rp.row - pos.row), Math.abs(rp.col - pos.col));
+          return {
+            playerId: rp.playerId,
+            name: rp.name,
+            distTiles,
+            inRange: distTiles <= radius,
+            busy: Boolean(rp.busy),
+          };
+        })
+        .sort((a, b) => Number(b.inRange) - Number(a.inRange) || a.distTiles - b.distTiles);
+
+      this.modalBody.innerHTML = pvpNearbyModalHtml({
+        isOnline,
+        party: this.party,
+        nearby,
+        challengeRadius: radius,
+        statusText: this.pvpStatusText,
+      });
+      this.modalBody.querySelector('#pg-pvp-close')?.addEventListener('click', () => this.closeModal());
+      this.modalBody.querySelectorAll<HTMLButtonElement>('[data-pvp-challenge]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const targetId = btn.dataset.pvpChallenge;
+          if (!targetId) return;
+          this.pvpSenders?.sendChallenge(targetId);
+          this.pvpStatusText = 'Sending challenge...';
+          this.renderModal();
+        });
+      });
+      return;
+    }
+
+    if (this.activeModal === 'pvp-team') {
+      const ts = this.pvpTeamSelect;
+      if (!ts) {
+        this.closeModal();
+        return;
+      }
+      const countdownSec = Math.max(0, Math.ceil((ts.deadlineAt - this.getServerNow()) / 1000));
+      this.modalBody.innerHTML = pvpTeamSelectModalHtml({
+        opponentName: ts.opponentName,
+        battleLevel: ts.battleLevel,
+        requiredCount: ts.requiredCount,
+        team: ts.team,
+        selected: ts.selected,
+        countdownSec,
+        waiting: ts.waiting,
+      });
+      this.modalBody.querySelectorAll<HTMLButtonElement>('[data-pvp-pick]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          if (!this.pvpTeamSelect || this.pvpTeamSelect.waiting) return;
+          const idx = Number(btn.dataset.pvpPick);
+          const pos = this.pvpTeamSelect.selected.indexOf(idx);
+          if (pos >= 0) {
+            this.pvpTeamSelect.selected.splice(pos, 1);
+          } else if (this.pvpTeamSelect.selected.length < this.pvpTeamSelect.requiredCount) {
+            this.pvpTeamSelect.selected.push(idx);
+          }
+          this.renderModal();
+        });
+      });
+      this.modalBody.querySelector('#pg-pvp-team-lock')?.addEventListener('click', () => {
+        if (!this.pvpTeamSelect || this.pvpTeamSelect.waiting) return;
+        if (this.pvpTeamSelect.selected.length !== this.pvpTeamSelect.requiredCount) return;
+        this.pvpTeamSelect.waiting = true;
+        this.renderModal();
+        this.pvpSenders?.sendTeam(this.pvpTeamSelect.matchId, [...this.pvpTeamSelect.selected]);
+      });
+      return;
+    }
+
+    if (this.activeModal === 'league') {
+      const isOnline = this.leagueSenders ? this.leagueSenders.isOnline() : false;
+      this.modalBody.innerHTML = leagueModalHtml({
+        snapshot: this.leagueSnapshot,
+        myState: this.leagueMyState,
+        selectedPicks: this.leagueSelectedPicks,
+        isOnline,
+        nowMs: this.getServerNow(),
+        statusMessage: this.leagueStatusText,
+      });
+      this.modalBody.querySelector('#pg-league-close')?.addEventListener('click', () => this.closeModal());
+      this.modalBody.querySelector('#pg-league-checkin-form')?.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        const input = this.modalBody.querySelector<HTMLInputElement>('#pg-league-venue-code');
+        const code = input?.value.trim().toUpperCase() ?? '';
+        if (!code) return;
+        this.leagueStatusText = 'Checking in...';
+        this.leagueSenders?.sendCheckin(code);
+        this.renderModal();
+      });
+      this.modalBody.querySelectorAll<HTMLButtonElement>('[data-league-pick]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const raw = btn.dataset.leaguePick ?? '';
+          const [source, idxStr] = raw.split(':');
+          const idx = Number(idxStr);
+          if ((source !== 'party' && source !== 'box') || !Number.isInteger(idx)) return;
+          const pos = this.leagueSelectedPicks.findIndex((p) => p.source === source && p.idx === idx);
+          if (pos >= 0) {
+            this.leagueSelectedPicks.splice(pos, 1);
+          } else {
+            const req = this.leagueMyState?.requiredCount ?? 3;
+            if (this.leagueSelectedPicks.length < req) {
+              this.leagueSelectedPicks.push({ source, idx });
+            }
+          }
+          this.renderModal();
+        });
+      });
+      this.modalBody.querySelector('#pg-league-team-lock')?.addEventListener('click', () => {
+        const req = this.leagueMyState?.requiredCount ?? 3;
+        if (this.leagueSelectedPicks.length !== req) return;
+        this.leagueStatusText = 'Locking Lv.30 team...';
+        this.leagueSenders?.sendTeam([...this.leagueSelectedPicks]);
+        this.renderModal();
+      });
+      return;
+    }
+
+    if (this.activeModal === 'menu') {
+      const earned = this.getEarnedBadgeCount();
+      const required = this.eventConfig.badgesRequired ?? 4;
+      this.modalBody.innerHTML = menuModalHtml({
+        badgesEarned: earned,
+        badgesRequired: required,
+        leagueQualified: earned >= required,
+        pocketActive: Boolean(this.callbacks.isPocketModeActive?.()),
+        gpsLabel: this.callbacks.getGpsLabel?.(),
+      });
+      this.modalBody.querySelector('#fr-modal-close')?.addEventListener('click', () => this.closeModal());
+      this.modalBody.querySelectorAll<HTMLButtonElement>('[data-menu-action]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const action = btn.dataset.menuAction;
+          this.sound.playSfx('ui_confirm');
+          if (action === 'party') this.openModal('party');
+          else if (action === 'bag') this.openBag(false);
+          else if (action === 'map') this.openMapPanel();
+          else if (action === 'pvp') this.openPvpPanel();
+          else if (action === 'trainer') this.openModal('trainer');
+          else if (action === 'league') this.openLeaguePanel();
+          else if (action === 'help') this.openHelpPanel();
+          else if (action === 'pocket') {
+            this.closeModal();
+            this.callbacks.onTogglePocketMode?.();
+          }
+        });
+      });
+      return;
+    }
+
+    if (this.activeModal === 'map') {
+      if (!this.mapWorld) {
+        this.callbacks.onToast('Map data is still loading, so wait a moment and try again.', 2400);
+        this.closeModal();
+        return;
+      }
+      const pose = this.playerPoseGetter?.() ?? {
+        row: this.lastPlayerRow,
+        col: this.lastPlayerCol,
+        facing: this.lastPlayerFacing,
+        cameraYawRad: 0,
+      };
+      const points = computeCampusMapPoints({
+        world: this.mapWorld,
+        gyms: this.eventConfig.gyms,
+        badges: this.badges,
+        cooldowns: this.gymCooldowns,
+        playerRow: pose.row,
+        playerCol: pose.col,
+        playerFacing: pose.facing,
+        nowMs: this.getServerNow(),
+      });
+      this.modalBody.innerHTML = mapModalHtml({ points });
+      this.modalBody.querySelector('#fr-modal-close')?.addEventListener('click', () => this.closeModal());
+      return;
+    }
+
+    if (this.activeModal === 'help') {
+      const earned = this.getEarnedBadgeCount();
+      const required = this.eventConfig.badgesRequired ?? 4;
+      const online = this.gymOnlineChecker ? this.gymOnlineChecker() : false;
+      this.modalBody.innerHTML = helpModalHtml({
+        playerName: this.trainerProfile.name || 'Trainer',
+        eventCode: this.callbacks.getEventCode?.() ?? null,
+        helpdeskLocation: this.eventConfig.helpdeskLocation ?? 'Main Lobby Helpdesk',
+        online,
+        badgesEarned: earned,
+        badgesRequired: required,
+      });
+      this.modalBody.querySelector('#fr-modal-close')?.addEventListener('click', () => this.closeModal());
+      this.modalBody.querySelector('#pg-help-stuck-btn')?.addEventListener('click', () => {
+        triggerGameStuckReset(
+          localStorageAdapter,
+          () => window.location.reload(),
+          () => this.callbacks.onDisconnectForReset?.()
+        );
+      });
+      return;
+    }
+
     if (this.activeModal === 'trainer') {
       const earnedCount = this.badges.filter((b) => b.earned).length;
       const preset = ARCHETYPE_PRESETS[this.trainerProfile.archetype] ?? ARCHETYPE_PRESETS.ace;
@@ -1565,11 +2407,11 @@ export class GameHud {
 
   private throwBallInBattle(capType: string): void {
     if (capType === 'master_ball') {
-      this.callbacks.onToast('Master Balls are not permitted in this event!');
+      this.callbacks.onToast('Master Balls are disabled for this event, so pick another ball.');
       return;
     }
     if (!this.isBattleActive) {
-      this.callbacks.onToast('Out of those Balls!');
+      this.callbacks.onToast('Balls can only be thrown in wild battles, so keep walking near tall grass.');
       return;
     }
     this.closeModal();
@@ -1583,7 +2425,10 @@ export class GameHud {
 
   private getWasmEngine(): Promise<FireRedWasmEngine> {
     if (!this.wasmEnginePromise) {
-      this.wasmEnginePromise = FireRedWasmEngine.loadFromUrl('/wasm/firered.wasm');
+      this.wasmEnginePromise = FireRedWasmEngine.loadFromUrl('/wasm/firered.wasm').catch((err) => {
+        this.wasmEnginePromise = null;
+        throw err;
+      });
     }
     return this.wasmEnginePromise;
   }
@@ -1678,7 +2523,10 @@ export class GameHud {
     );
     const wasGymBattle = this.activeTrainerIsGym;
     const finishedGymTicket = this.activeGymTicket;
+    const onFinishedCb = this.pendingBattleFinishedCb;
+    this.pendingBattleFinishedCb = null;
     wasm.setCustomEnemy(false);
+    wasm.setGuaranteedCatch(false);
 
     let msg = 'Battle finished!';
     let gymLossHint: GymLossHint | null = null;
@@ -1775,15 +2623,23 @@ export class GameHud {
       this.pendingMoveLearns = [...this.pendingMoveLearns, ...prog.pendingMoves];
       this.advancePendingMoveLearn();
     }
+    if (onFinishedCb) {
+      onFinishedCb(outcome);
+    }
   }
 
   public startWildEncounter(
     forcedSpecies?: string,
     forcedLevel?: number,
     terrain = 'grass',
-    forcedMoves?: number[]
+    forcedMoves?: number[],
+    opts?: { guaranteedCatch?: boolean; onFinished?: (outcome: BattleOutcome) => void }
   ): void {
     if (this.isBattleActive) return;
+    if (this.eventPaused && !opts?.guaranteedCatch) {
+      this.callbacks.onToast(`Event is paused: ${this.eventPauseReason ?? 'New battles are blocked.'}`, 2800);
+      return;
+    }
     const zone = findZoneForTile(this.lastPlayerRow, this.lastPlayerCol);
     const rolled = forcedSpecies
       ? null
@@ -1801,6 +2657,7 @@ export class GameHud {
     const enemySpeciesId = resolveSpeciesId(this.engine.db, targetSpecies);
     this.activeTrainerBadgeId = null;
     this.activeTrainerIsGym = false;
+    this.pendingBattleFinishedCb = opts?.onFinished ?? null;
     this.callbacks.onEncounterOfferChanged?.(null);
     this.snapshotPreBattleMons();
     this.wasmLoading = true;
@@ -1818,23 +2675,18 @@ export class GameHud {
         wasm.setXpMultiplier(this.eventConfig.xpMultiplier);
         wasm.setLevelCap(this.getCurrentLevelCap());
         wasm.setCustomEnemy(false);
+        wasm.setGuaranteedCatch(Boolean(opts?.guaranteedCatch));
         wasm.syncStateToWasm(this.store.state, this.engine.db);
         wasm.setEnemyMon(0, enemySpeciesId, targetLevel, targetMoves);
         wasm.startWildBattle(terrain);
         this.launchWasmStage(wasm, false);
       })
       .catch((err) => {
-        this.battleOverlay.classList.add('visible');
-        this.wasmLoading = false;
         console.error('[PokeGrid] FireRed WASM battle failed to load/start', err);
-        const msg = err instanceof Error ? err.message : String(err);
-        this.battleOverlay.innerHTML = `<div style="position:fixed;inset:0;display:flex;flex-direction:column;gap:12px;align-items:center;justify-content:center;background:#000;color:#f8f8f8;font:16px/1.4 monospace;z-index:60;padding:24px;text-align:center;"><div>FireRed WASM battle failed to start.</div><div style="font-size:12px;opacity:.85;max-width:720px;white-space:pre-wrap;">${msg}</div><button id="fr-wasm-fail-close" style="padding:10px 16px;font:inherit;">Close</button></div>`;
-        this.battleOverlay.querySelector('#fr-wasm-fail-close')?.addEventListener('click', () => {
-          this.battleOverlay.classList.remove('visible');
-          this.battleOverlay.innerHTML = '';
-          this.saveSync.setInBattle(false);
-          this.callbacks.onBattleStateChanged(false);
-        });
+        this.showBattleLaunchError(
+          'Battle failed to start.',
+          'Check your connection and tap Reload or try again in a moment.'
+        );
       });
   }
 
@@ -1846,7 +2698,15 @@ export class GameHud {
     this.activeTrainerIsGym = false;
     this.activeGymTicket = null;
     this.preBattleSnapshots = [];
-    this.battleOverlay.innerHTML = `<div style="position:fixed;inset:0;display:flex;flex-direction:column;gap:12px;align-items:center;justify-content:center;background:#000;color:#f8f8f8;font:16px/1.4 monospace;z-index:60;padding:24px;text-align:center;"><div>${title}</div><div style="font-size:12px;opacity:.85;max-width:720px;white-space:pre-wrap;">${detail}</div><button id="fr-wasm-fail-close" style="padding:10px 16px;font:inherit;">Close</button></div>`;
+    const message = formatActionableError(`${title} ${detail}`, 'Close this screen and try again.');
+    this.battleOverlay.innerHTML = `<div class="pg-error-screen" role="alert"><div class="pg-error-card"><h2>${title}</h2><p>${message}</p><div class="pg-error-actions"><button type="button" class="fr-cmd-btn primary pg-tap-target" id="fr-wasm-fail-reload">Reload</button><button type="button" class="fr-cmd-btn pg-tap-target" id="fr-wasm-fail-close">Close</button></div></div></div>`;
+    this.battleOverlay.querySelector('#fr-wasm-fail-reload')?.addEventListener('click', () => {
+      triggerGameStuckReset(
+        localStorageAdapter,
+        () => window.location.reload(),
+        () => this.callbacks.onDisconnectForReset?.()
+      );
+    });
     this.battleOverlay.querySelector('#fr-wasm-fail-close')?.addEventListener('click', () => {
       this.battleOverlay.classList.remove('visible');
       this.battleOverlay.innerHTML = '';
@@ -1861,8 +2721,8 @@ export class GameHud {
     if (trainerId === null) {
       this.gymSync.clearActiveTicketWithoutResult();
       this.showBattleLaunchError(
-        'Gym battle failed to start (no cooldown applied).',
-        `Unknown trainer '${ticket.trainerSlug}'.`
+        'Gym battle failed to start.',
+        'No cooldown was applied, so ask the gym volunteer to check this gym setup.'
       );
       return;
     }
@@ -1900,8 +2760,10 @@ export class GameHud {
       .catch((err) => {
         console.error('[PokeGrid] FireRed WASM gym battle failed to load/start', err);
         this.gymSync.clearActiveTicketWithoutResult();
-        const msg = err instanceof Error ? err.message : String(err);
-        this.showBattleLaunchError('Gym battle failed to start (no cooldown applied).', msg);
+        this.showBattleLaunchError(
+          'Gym battle failed to start.',
+          'No cooldown was applied, so check your connection and try entering again.'
+        );
       });
   }
 
@@ -1909,20 +2771,29 @@ export class GameHud {
     trainerSlug: string,
     terrain = 'building',
     badgeId?: string,
-    npcId?: string
+    npcId?: string,
+    opts?: {
+      customEnemy?: Array<{ speciesId: number; level: number; moves: number[] }>;
+      onFinished?: (outcome: BattleOutcome) => void;
+    }
   ): void {
     if (this.isBattleActive) return;
+    if (this.eventPaused && !opts?.customEnemy) {
+      this.callbacks.onToast(`Event is paused: ${this.eventPauseReason ?? 'New battles are blocked.'}`, 2800);
+      return;
+    }
     const trainerId = resolveTrainerId(trainerSlug, this.engine.db);
     if (trainerId === null) {
       this.showBattleLaunchError(
-        'Trainer battle failed to start (no cooldown applied).',
-        `Unknown trainer '${trainerSlug}'.`
+        'Trainer battle failed to start.',
+        'Ask an organiser to check this trainer setup before retrying.'
       );
       return;
     }
     this.activeTrainerBadgeId = badgeId ?? null;
     this.activeTrainerId = npcId ?? null;
     this.activeTrainerIsGym = Boolean(badgeId);
+    this.pendingBattleFinishedCb = opts?.onFinished ?? null;
     if (this.activeTrainerIsGym) {
       // Spec 06: free full heal before every gym battle.
       this.store.healParty(true);
@@ -1942,15 +2813,25 @@ export class GameHud {
         this.wasmLoading = false;
         wasm.setXpMultiplier(this.eventConfig.xpMultiplier);
         wasm.setLevelCap(this.getCurrentLevelCap());
-        wasm.setCustomEnemy(false);
+        wasm.setGuaranteedCatch(false);
         wasm.syncStateToWasm(this.store.state, this.engine.db);
+        if (opts?.customEnemy && opts.customEnemy.length > 0) {
+          wasm.setCustomEnemy(true);
+          opts.customEnemy.forEach((m, slot) => {
+            wasm.setEnemyMon(slot, m.speciesId, m.level, m.moves);
+          });
+        } else {
+          wasm.setCustomEnemy(false);
+        }
         wasm.startTrainerBattle(trainerId, terrain);
         this.launchWasmStage(wasm, true);
       })
       .catch((err) => {
         console.error('[PokeGrid] FireRed WASM trainer battle failed to load/start', err);
-        const msg = err instanceof Error ? err.message : String(err);
-        this.showBattleLaunchError('Trainer battle failed to start (no cooldown applied).', msg);
+        this.showBattleLaunchError(
+          'Trainer battle failed to start.',
+          'Check your connection and try again.'
+        );
       });
   }
 
@@ -1993,6 +2874,16 @@ export class GameHud {
   }
 
   private async handleBattleMove(idx: number): Promise<void> {
+    if (this.pvpBattle) {
+      const pb = this.pvpBattle;
+      if (pb.finished || pb.animating || pb.paused || pb.waiting || pb.needSwitch) return;
+      pb.waiting = true;
+      pb.confirmingForfeit = false;
+      pb.statusBanner = 'Waiting for opponent...';
+      this.renderPvpBottomPanel();
+      this.pvpSenders?.sendAction(pb.matchId, pb.turn, { kind: 'move', moveIdx: idx });
+      return;
+    }
     if (this.isAnimatingBattle || !this.store.battle) return;
     this.selectedMoveIdx = idx;
     await this.runBattleTurn({ kind: 'move', moveIdx: idx });

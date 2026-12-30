@@ -294,10 +294,10 @@ export function calculateCatchAttempt(
   db: FireRedDatabase,
   enemy: MonInstance,
   ballSlug: string,
-  opts?: { turnCount?: number; alreadyOwned?: boolean },
+  opts?: { turnCount?: number; alreadyOwned?: boolean; guaranteedCatch?: boolean },
   rng: Rng = { next: () => Math.random() }
 ): CatchAttemptResult {
-  if (ballSlug === 'master_ball') {
+  if (ballSlug === 'master_ball' || opts?.guaranteedCatch) {
     return { caught: true, shakes: 3 };
   }
 

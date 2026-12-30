@@ -56,6 +56,7 @@ export interface AdminCallbacks {
   onWorldChanged: () => void;
   showToast: (msg: string, ms?: number) => void;
   onResetRequested: () => Promise<void>;
+  getAuthToken?: () => string;
 }
 
 export class AdminEditor {
@@ -837,9 +838,12 @@ export class AdminEditor {
   public async saveToServer(): Promise<void> {
     this.persistLocal();
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const token = this.callbacks.getAuthToken?.();
+      if (token) headers.Authorization = `Bearer ${token}`;
       const res = await fetch('/api/admin/save-world', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify(this.world),
       });
       const data = await res.json();

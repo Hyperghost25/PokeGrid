@@ -42,15 +42,12 @@ extern u16 gSpecialVar_ItemId;
 u32 gHostXpMultiplier = 1;
 u32 gHostLevelCap = 100;
 u8 gHostCustomEnemy = 0;
+u8 gHostGuaranteedCatch = 0;
 
 static u32 sFramebuffer[240 * 160];
 static u32 sFrameCounter = 0;
 static bool8 sInitialized = FALSE;
 static u8 sHostMenuMode = 0;
-static u8 sHostPvpActive = 0;
-static u8 sHostPvpEnemyWaiting = 0;
-static s16 sHostPvpEnemyAction = -1;
-static s16 sHostPvpEnemySwitch = -1;
 
 enum HostInputMode {
     HOST_INPUT_BUSY = 0,
@@ -59,44 +56,7 @@ enum HostInputMode {
     HOST_INPUT_SWITCH = 3,
     HOST_INPUT_BAG = 4,
     HOST_INPUT_OVER = 5,
-    HOST_INPUT_ENEMY_WAIT = 6,
 };
-
-u8 FrWasm_IsPvpActive(void)
-{
-    return sHostPvpActive;
-}
-
-s32 FrWasm_ConsumePvpEnemyAction(s32 *outKind, s32 *outIdx)
-{
-    if (sHostPvpEnemyAction < 0) {
-        sHostPvpEnemyWaiting = 1;
-        return 0;
-    }
-    s32 val = sHostPvpEnemyAction;
-    sHostPvpEnemyAction = -1;
-    sHostPvpEnemyWaiting = 0;
-    if (val >= 100) {
-        *outKind = 1;
-        *outIdx = val - 100;
-    } else {
-        *outKind = 0;
-        *outIdx = val;
-    }
-    return 1;
-}
-
-s32 FrWasm_ConsumePvpEnemySwitch(s32 *outIdx)
-{
-    if (sHostPvpEnemySwitch < 0) {
-        sHostPvpEnemyWaiting = 2;
-        return 0;
-    }
-    *outIdx = sHostPvpEnemySwitch;
-    sHostPvpEnemySwitch = -1;
-    sHostPvpEnemyWaiting = 0;
-    return 1;
-}
 
 void FrWasm_NotifyPartyMenuOpened(void)
 {
@@ -154,6 +114,7 @@ void fr_init(u32 seed)
     sHostMenuMode = HOST_INPUT_BUSY;
     sFrameCounter = 0;
     gHostCustomEnemy = 0;
+    gHostGuaranteedCatch = 0;
     sInitialized = TRUE;
 }
 
@@ -315,11 +276,7 @@ __attribute__((export_name("fr_start_wild_battle")))
 void fr_start_wild_battle(u32 terrainId)
 {
     if (!sInitialized) fr_init(12345);
-    sHostPvpActive = 0;
     gHostCustomEnemy = 0;
-    sHostPvpEnemyWaiting = 0;
-    sHostPvpEnemyAction = -1;
-    sHostPvpEnemySwitch = -1;
     FrWasm_ResetBattleGraphicsAndTasks();
     gBattleTypeFlags = 0;
     gBattleTerrain = (u8)terrainId;
@@ -331,47 +288,13 @@ __attribute__((export_name("fr_start_trainer_battle")))
 void fr_start_trainer_battle(u32 trainerId, u32 terrainId)
 {
     if (!sInitialized) fr_init(12345);
-    sHostPvpActive = 0;
-    sHostPvpEnemyWaiting = 0;
-    sHostPvpEnemyAction = -1;
-    sHostPvpEnemySwitch = -1;
+    gHostGuaranteedCatch = 0;
     FrWasm_ResetBattleGraphicsAndTasks();
     gTrainerBattleOpponent_A = (u16)trainerId;
     gBattleTypeFlags = BATTLE_TYPE_TRAINER;
     gBattleTerrain = (u8)terrainId;
     PlayBGM((trainerId >= 414 && trainerId <= 420) || trainerId == 350 ? MUS_VS_GYM_LEADER : MUS_VS_TRAINER);
     CB2_InitBattle();
-}
-
-__attribute__((export_name("fr_start_pvp_battle")))
-void fr_start_pvp_battle(u32 seed, u32 terrainId)
-{
-    if (!sInitialized) fr_init(seed ? seed : 12345);
-    SeedRng((u16)(seed & 0xFFFFu));
-    sHostPvpActive = 1;
-    gHostCustomEnemy = 0;
-    sHostPvpEnemyWaiting = 0;
-    sHostPvpEnemyAction = -1;
-    sHostPvpEnemySwitch = -1;
-    FrWasm_ResetBattleGraphicsAndTasks();
-    gTrainerBattleOpponent_A = 1;
-    gBattleTypeFlags = BATTLE_TYPE_TRAINER;
-    gBattleTerrain = (u8)terrainId;
-    PlayBGM(MUS_VS_TRAINER);
-    CB2_InitBattle();
-}
-
-__attribute__((export_name("fr_submit_enemy_action")))
-void fr_submit_enemy_action(s32 kind, s32 idx)
-{
-    if (kind == 1) {
-        sHostPvpEnemyAction = (s16)(100 + (idx % 6));
-    } else if (kind == 2) {
-        sHostPvpEnemySwitch = (s16)(idx % 6);
-    } else {
-        sHostPvpEnemyAction = (s16)(idx & 3);
-    }
-    sHostPvpEnemyWaiting = 0;
 }
 
 __attribute__((export_name("fr_step_frame")))
@@ -415,7 +338,6 @@ __attribute__((export_name("fr_get_input_state")))
 u32 fr_get_input_state(void)
 {
     if (gBattleOutcome != 0 && !gPaletteFade.active) return HOST_INPUT_OVER;
-    if (sHostPvpActive && sHostPvpEnemyWaiting) return HOST_INPUT_ENEMY_WAIT;
     if (sHostMenuMode == HOST_INPUT_SWITCH || sHostMenuMode == HOST_INPUT_BAG) {
         return sHostMenuMode;
     }
@@ -573,6 +495,12 @@ __attribute__((export_name("fr_set_custom_enemy")))
 void fr_set_custom_enemy(u32 flag)
 {
     gHostCustomEnemy = flag ? 1 : 0;
+}
+
+__attribute__((export_name("fr_set_guaranteed_catch")))
+void fr_set_guaranteed_catch(u32 flag)
+{
+    gHostGuaranteedCatch = flag ? 1 : 0;
 }
 
 __attribute__((export_name("fr_get_pokedex_caught")))

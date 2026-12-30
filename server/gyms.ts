@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { FireRedDatabase } from '../client/src/data/fireredTypes.ts';
-import { getGymLossHint } from '../client/src/core/gyms.ts';
+import { GYM_TIER_LEVELS, getGymLossHint } from '../client/src/core/gyms.ts';
 import type {
   EventConfig,
   GymConfig,
@@ -9,12 +9,7 @@ import type {
   ServerMessage,
 } from '../shared/protocol.ts';
 
-const TIER_LEVELS: readonly (readonly number[])[] = [
-  [9, 10],
-  [14, 15, 16],
-  [20, 21, 22],
-  [26, 26, 27, 28],
-];
+const TIER_LEVELS = GYM_TIER_LEVELS;
 
 /** Exact Spec 07 teams indexed by gymId and tier (0, 1, 2, 3+ badges already held). */
 export const GYM_TEAM_TIERS: Record<string, readonly (readonly string[])[]> = {
@@ -265,6 +260,21 @@ export class GymManager {
     return this.liveCodes.get(gymId) ?? null;
   }
 
+  public getAllLiveCodes(): Record<string, string> {
+    return Object.fromEntries(this.liveCodes);
+  }
+
+  public clearActiveTickets(playerId: string): number {
+    let cleared = 0;
+    for (const ticket of this.tickets.values()) {
+      if (ticket.playerId === playerId && !ticket.used) {
+        ticket.used = true;
+        cleared += 1;
+      }
+    }
+    return cleared;
+  }
+
   private findGymByCode(rawCode: string): GymConfig | null {
     const norm = rawCode.trim().toUpperCase();
     if (!norm) return null;
@@ -278,7 +288,7 @@ export class GymManager {
     return rec.badges.some((b) => b.gymId === gym.gymId || b.gymId === gym.badgeId);
   }
 
-  private hasActiveTicket(playerId: string, nowMs: number): boolean {
+  public hasActiveTicket(playerId: string, nowMs: number): boolean {
     for (const ticket of this.tickets.values()) {
       if (ticket.playerId !== playerId || ticket.used) continue;
       if (nowMs <= ticket.expiresAt) return true;

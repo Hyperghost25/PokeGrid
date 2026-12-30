@@ -36,7 +36,7 @@ export class PlayerController {
   private toCol = 0;
   private moveProgress = 0;
   private stepToggle = 0;
-  private readonly tilesPerSec = 4.6;
+  private readonly tilesPerSec = 4.0;
 
   constructor(world: WorldData, playerSheetTex: THREE.Texture) {
     this.row = world.playerStart[0];

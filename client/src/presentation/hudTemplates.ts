@@ -7,7 +7,14 @@ import type { MonInstance, MonMoveSlot, SpeciesRecord } from '../data/fireredTyp
 import type { BadgeInfo } from '../core/gameState.ts';
 import type { BagEntry, BagPocket } from '../core/inventory.ts';
 import type { TrainerProfile } from '../trainerProfile.ts';
-import type { GymLossHint } from '../../../shared/protocol.ts';
+import type {
+  GymLossHint,
+  LeagueMatchEntry,
+  LeagueMyState,
+  LeaguePublicSnapshot,
+  LeagueTeamPick,
+} from '../../../shared/protocol.ts';
+import { formatShortCooldown, type CampusMapData } from '../core/playerHud.ts';
 import {
   battleHpBarClass,
   genderIcon,
@@ -42,12 +49,30 @@ export interface TrainerModalView {
   cardImgSrc: string;
 }
 
+export interface PvpBottomView {
+  turn: number;
+  countdownSec: number;
+  message: string;
+  moves: MonMoveSlot[];
+  effectivenessHints: string[];
+  team: MonInstance[];
+  activeIdx: number;
+  mode: 'moves' | 'switch';
+  forcedSwitch?: boolean;
+  waiting: boolean;
+  disabled: boolean;
+  confirmingForfeit: boolean;
+  statusBanner?: string | null;
+  weather?: string;
+}
+
 export interface BattleBottomView {
   mode: 'root' | 'fight' | 'busy';
   message: string;
   moves: MonMoveSlot[];
   selectedMoveIdx: number;
   leadName: string;
+  pvp?: PvpBottomView;
 }
 
 export interface BattleOverlayView {
@@ -211,7 +236,102 @@ export function moveInfoHtml(mv?: MonMoveSlot): string {
           `;
 }
 
+export function pvpMoveEffectivenessLabel(mult: number, power: number): string {
+  if (power <= 0) return 'STATUS';
+  if (mult === 0) return '0x';
+  if (mult >= 4) return '4x';
+  if (mult >= 2) return '2x';
+  if (mult <= 0.25) return '1/4x';
+  if (mult < 1) return '1/2x';
+  return '1x';
+}
+
+export function pvpBottomHtml(view: PvpBottomView): string {
+  const locked = view.disabled || view.waiting;
+  const allOutOfPp = view.moves.length > 0 && view.moves.every((m) => m.pp <= 0);
+  const bannerText =
+    view.statusBanner ?? (view.waiting ? 'Waiting for opponent...' : null);
+  const weatherTag =
+    view.weather && view.weather !== 'none'
+      ? `<span class="pg-pvp-weather-tag">${view.weather.toUpperCase()}</span>`
+      : '';
+
+  const moveButtons = allOutOfPp
+    ? `<button type="button" class="pg-pvp-move-btn pg-pvp-struggle" data-move="0" ${locked ? 'disabled' : ''}>
+        <span class="pg-pvp-mv-top"><strong>STRUGGLE</strong><span class="pg-pvp-mv-eff">1x</span></span>
+        <span class="pg-pvp-mv-sub"><span>NORMAL</span><span>PP --</span></span>
+      </button>`
+    : view.moves
+        .slice(0, 4)
+        .map((mv, i) => {
+          const hint = view.effectivenessHints[i] ?? (mv.power > 0 ? '1x' : 'STATUS');
+          const effCls =
+            hint === '2x' || hint === '4x'
+              ? 'eff-se'
+              : hint === '0x'
+                ? 'eff-imm'
+                : hint === '1/2x' || hint === '1/4x'
+                  ? 'eff-nve'
+                  : '';
+          const dis = locked || mv.pp <= 0;
+          return `<button type="button" class="pg-pvp-move-btn ${effCls}" data-move="${i}" ${dis ? 'disabled' : ''}>
+            <span class="pg-pvp-mv-top"><strong>${mv.name}</strong><span class="pg-pvp-mv-eff">${hint}</span></span>
+            <span class="pg-pvp-mv-sub"><span>${mv.typeName.toUpperCase()}</span><span>PP ${mv.pp}/${mv.maxPp}</span></span>
+          </button>`;
+        })
+        .join('');
+
+  const switchButtons = view.team
+    .map((mon, idx) => {
+      const isActive = idx === view.activeIdx;
+      const isFainted = mon.hp <= 0;
+      const dis = locked || isActive || isFainted;
+      const st = mon.status !== 'ok' && mon.status !== 'fnt' ? ` · ${mon.status.toUpperCase()}` : '';
+      return `<button type="button" class="pg-pvp-move-btn pg-pvp-switch-btn ${isActive ? 'active' : ''} ${isFainted ? 'fainted' : ''}" data-pvp-switch="${idx}" ${dis ? 'disabled' : ''}>
+        <span class="pg-pvp-mv-top"><strong>${mon.name}</strong><span>Lv${mon.level}</span></span>
+        <span class="pg-pvp-mv-sub"><span>HP ${mon.hp}/${mon.maxHp}${st}</span><span>${isActive ? 'ACTIVE' : isFainted ? 'FAINTED' : 'SEND'}</span></span>
+      </button>`;
+    })
+    .join('');
+
+  const bodyHtml =
+    view.mode === 'switch' || view.forcedSwitch
+      ? `<div class="pg-pvp-switch-grid">${switchButtons}</div>`
+      : `<div class="pg-pvp-moves-grid">${moveButtons}</div>`;
+
+  const forfeitControls = view.confirmingForfeit
+    ? `<span class="pg-pvp-confirm-label">Forfeit match?</span>
+       <button type="button" class="fr-cmd-btn pg-pvp-danger" data-pvp-forfeit-confirm>YES, FORFEIT</button>
+       <button type="button" class="fr-cmd-btn" data-pvp-forfeit-cancel>CANCEL</button>`
+    : `<button type="button" class="fr-cmd-btn pg-pvp-danger" data-pvp-forfeit-req>FORFEIT</button>`;
+
+  const toggleBtn = view.forcedSwitch
+    ? ''
+    : view.mode === 'switch'
+      ? `<button type="button" class="fr-cmd-btn" data-pvp-mode="moves" ${locked ? 'disabled' : ''}>MOVES</button>`
+      : `<button type="button" class="fr-cmd-btn" data-pvp-mode="switch" ${locked ? 'disabled' : ''}>SWITCH</button>`;
+
+  return `
+    <div class="fr-battle-bottom v2 pg-pvp-cmd-panel">
+      <div class="pg-pvp-topbar">
+        <span class="pg-pvp-turn-label">TURN ${view.turn} ${weatherTag}</span>
+        <span class="pg-pvp-msg">${view.message}</span>
+        <span class="pg-pvp-timer">${Math.max(0, Math.ceil(view.countdownSec))}s</span>
+      </div>
+      ${bannerText ? `<div class="pg-pvp-wait" role="status">${bannerText}</div>` : ''}
+      ${bodyHtml}
+      <div class="pg-pvp-foot-btns">
+        <div class="pg-pvp-foot-left">${toggleBtn}</div>
+        <div class="pg-pvp-foot-right">${forfeitControls}</div>
+      </div>
+    </div>
+  `;
+}
+
 export function battleBottomHtml(view: BattleBottomView): string {
+  if (view.pvp) {
+    return pvpBottomHtml(view.pvp);
+  }
   if (view.mode === 'fight') {
     const activeMove = view.moves[view.selectedMoveIdx] ?? view.moves[0];
     return `
@@ -683,6 +803,659 @@ export function gymLossModalHtml(view: GymLossModalView): string {
         <div class="pg-gym-actions-row">
           <button type="button" class="fr-cmd-btn primary" id="pg-gym-loss-ok">GOT IT</button>
         </div>
+      </div>
+    </div>
+  `;
+}
+
+export interface PvpNearbyEntry {
+  playerId: string;
+  name: string;
+  distTiles: number;
+  inRange: boolean;
+  busy: boolean;
+}
+
+export function pvpNearbyModalHtml(view: {
+  isOnline: boolean;
+  party: MonInstance[];
+  nearby: PvpNearbyEntry[];
+  challengeRadius: number;
+  statusText?: string | null;
+}): string {
+  const partyPills = view.party
+    .map((m) => `<span class="pg-pvp-mon-chip">${m.name} Lv${m.level}</span>`)
+    .join('');
+
+  const rows =
+    view.nearby.length === 0
+      ? `<div class="pg-pvp-empty">No other trainers nearby yet. Walk within ${view.challengeRadius} tiles of a friend!</div>`
+      : view.nearby
+          .map((p) => {
+            const dis = !view.isOnline || !p.inRange || p.busy;
+            const label = p.busy
+              ? 'BUSY'
+              : !p.inRange
+                ? `${p.distTiles} TILES`
+                : 'CHALLENGE';
+            return `<div class="pg-pvp-nearby-row">
+              <div class="pg-pvp-nearby-meta">
+                <strong>${p.name}</strong>
+                <span>${p.distTiles} tile${p.distTiles === 1 ? '' : 's'} away${p.busy ? ' · In battle' : ''}</span>
+              </div>
+              <button type="button" class="fr-cmd-btn ${!dis ? 'primary' : ''}" data-pvp-challenge="${p.playerId}" ${dis ? 'disabled' : ''}>${label}</button>
+            </div>`;
+          })
+          .join('');
+
+  return `
+    <div class="pg-pvp-lobby">
+      <div class="pg-pvp-head">
+        <strong>LINK PVP (LV.30 · PICK 3)</strong>
+        <button type="button" class="fr-cmd-btn" id="pg-pvp-close">CLOSE</button>
+      </div>
+      <div class="pg-pvp-sub">${
+        view.isOnline
+          ? `Challenge any idle trainer within ${view.challengeRadius} tiles. Saved party & badges are untouched.`
+          : 'Connect to the game server to challenge nearby trainers.'
+      }</div>
+      <div class="pg-pvp-party-strip">${partyPills}</div>
+      <div class="pg-pvp-nearby-list">${rows}</div>
+      ${view.statusText ? `<div class="pg-pvp-status" id="pg-pvp-status">${view.statusText}</div>` : ''}
+    </div>
+  `;
+}
+
+export function pvpTeamSelectModalHtml(view: {
+  opponentName: string;
+  battleLevel: number;
+  requiredCount: number;
+  team: MonInstance[];
+  selected: number[];
+  countdownSec: number;
+  waiting: boolean;
+}): string {
+  const ready = view.selected.length === view.requiredCount && !view.waiting;
+  const rows = view.team
+    .map((mon, idx) => {
+      const order = view.selected.indexOf(idx);
+      const isPicked = order >= 0;
+      return `<button type="button" class="pg-pvp-move-btn pg-pvp-pick-btn ${isPicked ? 'selected' : ''}" data-pvp-pick="${idx}" ${view.waiting ? 'disabled' : ''}>
+        <span class="pg-pvp-mv-top"><strong>${mon.name}</strong><span>${isPicked ? `#${order + 1}` : `Lv${view.battleLevel}`}</span></span>
+        <span class="pg-pvp-mv-sub"><span>HP ${mon.maxHp}/${mon.maxHp}</span><span>${mon.moves.map((m) => m.name).slice(0, 2).join(', ')}</span></span>
+      </button>`;
+    })
+    .join('');
+
+  return `
+    <div class="pg-pvp-lobby">
+      <div class="pg-pvp-head">
+        <strong>VS ${view.opponentName} — PICK ${view.requiredCount}</strong>
+        <span class="pg-pvp-timer">${Math.max(0, Math.ceil(view.countdownSec))}s</span>
+      </div>
+      <div class="pg-pvp-sub">All creatures set to Lv.${view.battleLevel} with full HP, PP & status. Order matters: #1 leads!</div>
+      ${view.waiting ? '<div class="pg-pvp-wait" role="status">Waiting for opponent to pick their team...</div>' : ''}
+      <div class="pg-pvp-moves-grid">${rows}</div>
+      <div class="pg-pvp-actions">
+        <button type="button" class="fr-cmd-btn primary" id="pg-pvp-team-lock" ${ready ? '' : 'disabled'}>LOCK TEAM (${view.selected.length}/${view.requiredCount})</button>
+      </div>
+    </div>
+  `;
+}
+
+export function pvpResultCardHtml(view: {
+  winner: 'me' | 'peer' | 'draw';
+  opponentName: string;
+  events: string[];
+  reason?: string;
+}): string {
+  const headline =
+    view.winner === 'me'
+      ? 'VICTORY!'
+      : view.winner === 'peer'
+        ? 'DEFEAT'
+        : 'DRAW';
+  const lastLine = view.events[view.events.length - 1] ?? '';
+  return `
+    <div class="pg-pvp-result-overlay" role="dialog" aria-label="PvP Match Result">
+      <div class="pg-pvp-result-card">
+        <h2 class="pg-pvp-result-title ${view.winner}">${headline}</h2>
+        <div class="pg-pvp-result-opp">vs ${view.opponentName}</div>
+        ${view.reason ? `<div class="pg-pvp-result-reason">${view.reason}</div>` : ''}
+        ${lastLine ? `<p class="pg-pvp-result-msg">${lastLine}</p>` : ''}
+        <div class="pg-pvp-sub">Casual match — no XP, items, or badges changed.</div>
+        <button type="button" class="fr-cmd-btn primary" id="pg-pvp-result-close">CLOSE</button>
+      </div>
+    </div>
+  `;
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatCountdown(targetMs: number | null, nowMs: number, paused: boolean): string {
+  if (paused) return 'PAUSED';
+  if (targetMs === null) return '--:--';
+  const totalSec = Math.max(0, Math.ceil((targetMs - nowMs) / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function phaseBadgeText(snap: LeaguePublicSnapshot): string {
+  if (snap.paused) return 'PAUSED';
+  switch (snap.phase) {
+    case 'idle':
+      return 'WAITING FOR CUTOFF';
+    case 'checkin':
+      return 'CHECK-IN OPEN';
+    case 'team_select':
+      return 'LOCKING LV.30 TEAMS';
+    case 'draw_ready':
+      return `READY: ROUND ${snap.currentRound}`;
+    case 'final_ready':
+      return 'FINAL READY';
+    case 'round_active':
+      return snap.currentRound === snap.totalRounds && snap.totalRounds > 0
+        ? 'FINAL LIVE'
+        : `ROUND ${snap.currentRound} LIVE`;
+    case 'complete':
+      return snap.soleQualifier ? 'CHAMPION (SOLE QUALIFIER)' : 'CHAMPION CROWNED';
+  }
+}
+
+function matchHpBarHtml(pct: number, alive: number, total: number): string {
+  const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+  const cls = clamped > 50 ? 'green' : clamped > 20 ? 'yellow' : 'red';
+  return `<div class="pg-lg-hp-wrap">
+    <div class="pg-lg-hp-track"><div class="pg-lg-hp-fill ${cls}" style="width:${clamped}%"></div></div>
+    <span class="pg-lg-hp-text">${clamped}% · ${alive}/${total}</span>
+  </div>`;
+}
+
+function renderBracketColumnsHtml(snap: LeaguePublicSnapshot): string {
+  if (snap.totalRounds <= 0 || snap.matches.length === 0) {
+    if (snap.soleQualifier && snap.championName) {
+      return `<div class="pg-lg-empty">Sole qualifier: <strong>${escapeHtml(snap.championName)}</strong> is Champion!</div>`;
+    }
+    return `<div class="pg-lg-empty">Bracket will appear once the draw is complete.</div>`;
+  }
+
+  const cols: string[] = [];
+  for (let r = 1; r <= snap.totalRounds; r += 1) {
+    const rMatches = snap.matches.filter((m) => m.round === r);
+    const title = rMatches[0]?.roundLabel ?? `Round ${r}`;
+    const cards = rMatches
+      .map((m) => renderBracketMatchCard(m))
+      .join('');
+    cols.push(`<div class="pg-lg-round-col ${r === snap.totalRounds ? 'final' : ''}">
+      <div class="pg-lg-round-title">${escapeHtml(title)}</div>
+      <div class="pg-lg-round-matches">${cards}</div>
+    </div>`);
+  }
+  return `<div class="pg-lg-bracket">${cols.join('')}</div>`;
+}
+
+function renderBracketMatchCard(m: LeagueMatchEntry): string {
+  const aWin = Boolean(m.winnerId && m.winnerId === m.playerAId);
+  const bWin = Boolean(m.winnerId && m.winnerId === m.playerBId);
+  const nameA = m.playerAName ? escapeHtml(m.playerAName) : m.isBye ? 'BYE' : 'TBD';
+  const nameB = m.playerBName ? escapeHtml(m.playerBName) : m.isBye ? 'BYE' : 'TBD';
+  const live = m.live;
+  const statusTag = m.isBye
+    ? 'BYE'
+    : m.status === 'active'
+      ? `LIVE · T${live?.turn ?? 1}${live?.paused ? ' (PAUSED)' : ''}`
+      : m.status === 'finished'
+        ? m.overridden
+          ? 'OVERRIDE'
+          : 'DONE'
+        : 'PENDING';
+
+  return `<div class="pg-lg-match ${m.status} ${m.isFinal ? 'is-final' : ''}" data-match-id="${escapeHtml(m.matchId)}">
+    <div class="pg-lg-match-meta"><span>${escapeHtml(m.roundLabel)}</span><span class="pg-lg-badge ${m.status}">${statusTag}</span></div>
+    <div class="pg-lg-slot ${aWin ? 'winner' : ''}">
+      <span class="pg-lg-seed">${m.seedA ?? '-'}</span>
+      <span class="pg-lg-name">${nameA}</span>
+      ${live ? matchHpBarHtml(live.sideAHpPct, live.sideAAlive, Math.max(live.sideAMons.length, live.sideAAlive, 1)) : ''}
+    </div>
+    <div class="pg-lg-slot ${bWin ? 'winner' : ''}">
+      <span class="pg-lg-seed">${m.seedB ?? '-'}</span>
+      <span class="pg-lg-name">${nameB}</span>
+      ${live ? matchHpBarHtml(live.sideBHpPct, live.sideBAlive, Math.max(live.sideBMons.length, live.sideBAlive, 1)) : ''}
+    </div>
+    ${m.winReason ? `<div class="pg-lg-reason">${escapeHtml(m.winReason.replace(/_/g, ' '))}</div>` : ''}
+  </div>`;
+}
+
+export function leagueModalHtml(view: {
+  snapshot: LeaguePublicSnapshot | null;
+  myState: LeagueMyState | null;
+  selectedPicks: LeagueTeamPick[];
+  isOnline: boolean;
+  nowMs: number;
+  statusMessage?: string | null;
+}): string {
+  const snap = view.snapshot;
+  const me = view.myState;
+  const timer = snap ? formatCountdown(snap.roundEndsAt, view.nowMs, snap.paused) : '--:--';
+  const phaseLabel = snap ? phaseBadgeText(snap) : view.isOnline ? 'LOADING...' : 'OFFLINE';
+
+  const noticeHtml = me?.notice
+    ? `<div class="pg-lg-notice ${me.isQualifier ? 'qual' : 'keep'}">${escapeHtml(me.notice)}</div>`
+    : '';
+
+  const championHtml =
+    snap?.phase === 'complete' && snap.championName
+      ? `<div class="pg-lg-champion">
+          <div class="pg-lg-champ-kicker">${snap.soleQualifier ? 'SOLE QUALIFIER CHAMPION' : 'LEAGUE CHAMPION'}</div>
+          <div class="pg-lg-champ-name">${escapeHtml(snap.championName)}</div>
+          <a class="fr-cmd-btn primary" href="/api/league/standings.csv" download="league-standings.csv">EXPORT STANDINGS CSV</a>
+        </div>`
+      : '';
+
+  let bodySection = '';
+  if (!view.isOnline) {
+    bodySection = `<div class="pg-lg-empty">Connect to the server to view League status and check in.</div>`;
+  } else if (snap?.phase === 'checkin' && me?.isQualifier && !me.checkedIn) {
+    bodySection = `<form id="pg-league-checkin-form" class="pg-lg-form" autocomplete="off">
+      <div class="pg-lg-sub">Check in at <strong>${escapeHtml(snap.venue)}</strong> before the timer ends.</div>
+      <input id="pg-league-venue-code" class="pg-join-input pg-join-code" type="text" maxlength="16" placeholder="VENUE CODE" required />
+      <button type="submit" class="pg-join-submit">CHECK IN</button>
+    </form>`;
+  } else if (snap?.phase === 'checkin' && me?.isQualifier && me.checkedIn) {
+    bodySection = `<div class="pg-lg-notice qual">Checked in! Wait for team lock to open.</div>`;
+  } else if (snap?.phase === 'team_select' && me?.isQualifier && me.checkedIn && !me.teamLocked && me.pool) {
+    const selectedSet = new Set(view.selectedPicks.map((p) => `${p.source}:${p.idx}`));
+    const cards = me.pool
+      .map((opt) => {
+        const key = `${opt.source}:${opt.idx}`;
+        const picked = selectedSet.has(key);
+        const order = picked ? view.selectedPicks.findIndex((p) => `${p.source}:${p.idx}` === key) + 1 : 0;
+        return `<button type="button" class="pg-pvp-move-btn pg-pvp-pick-btn ${picked ? 'selected' : ''}" data-league-pick="${escapeHtml(key)}">
+          <span class="pg-pvp-mv-top"><strong>${escapeHtml(opt.name)}</strong><span>${picked ? `#${order}` : `${opt.source.toUpperCase()} Lv${opt.level}`}</span></span>
+          <span class="pg-pvp-mv-sub"><span>Lv${opt.level} → Lv30</span><span>${escapeHtml(opt.moves.slice(0, 2).join(', '))}</span></span>
+        </button>`;
+      })
+      .join('');
+    const ready = view.selectedPicks.length === me.requiredCount;
+    bodySection = `<div class="pg-lg-team-box">
+      <div class="pg-lg-sub">Pick ${me.requiredCount} from Party or Box (auto-scaled to Lv.30 and locked permanently). Timeout picks your 3 highest levels.</div>
+      <div class="pg-pvp-moves-grid">${cards}</div>
+      <div class="pg-pvp-actions">
+        <button type="button" class="fr-cmd-btn primary" id="pg-league-team-lock" ${ready ? '' : 'disabled'}>LOCK TEAM (${view.selectedPicks.length}/${me.requiredCount})</button>
+      </div>
+    </div>`;
+  } else if (me?.teamLocked && me.lockedTeam) {
+    const chips = me.lockedTeam
+      .map((m) => `<span class="pg-pvp-mon-chip">${escapeHtml(m.name)} Lv${m.level}</span>`)
+      .join('');
+    bodySection = `<div class="pg-lg-locked">
+      <div class="pg-lg-sub"><strong>Team Locked (Lv.30)</strong> — cannot be changed.</div>
+      <div class="pg-pvp-party-strip">${chips}</div>
+    </div>`;
+  }
+
+  const myMatchHtml = me?.activeMatch
+    ? `<div class="pg-lg-mymatch">
+        <strong>${escapeHtml(me.activeMatch.roundLabel)}</strong> vs <strong>${escapeHtml(me.activeMatch.opponentName)}</strong>
+        <span class="pg-lg-badge ${escapeHtml(me.activeMatch.status)}">${escapeHtml(me.activeMatch.status.toUpperCase())}</span>
+      </div>`
+    : '';
+
+  const bracketHtml = snap ? renderBracketColumnsHtml(snap) : '';
+
+  return `<div class="pg-lg-modal">
+    <div class="pg-pvp-head">
+      <strong>LEAGUE · ${escapeHtml(phaseLabel)}</strong>
+      <div class="pg-lg-head-right">
+        <span class="pg-league-timer">${escapeHtml(timer)}</span>
+        <button type="button" class="fr-cmd-btn" id="pg-league-close">CLOSE</button>
+      </div>
+    </div>
+    ${noticeHtml}
+    ${view.statusMessage ? `<div class="pg-pvp-status">${escapeHtml(view.statusMessage)}</div>` : ''}
+    ${championHtml}
+    ${myMatchHtml}
+    ${bodySection}
+    <div class="pg-lg-sub-links">
+      <a href="/league" target="_blank" rel="noopener" class="fr-cmd-btn">OPEN PROJECTOR</a>
+      ${snap?.standings.length ? `<a href="/api/league/standings.csv" download="league-standings.csv" class="fr-cmd-btn">CSV STANDINGS</a>` : ''}
+    </div>
+    <div class="pg-lg-scroll">${bracketHtml}</div>
+  </div>`;
+}
+
+/**
+ * Strictly read-only live projector template for /league.
+ * Contains no admin controls or auth prompts.
+ */
+export function leagueProjectorHtml(snap: LeaguePublicSnapshot, nowMs: number): string {
+  const timer = formatCountdown(snap.roundEndsAt, nowMs, snap.paused);
+  const activeMatches = snap.matches.filter((m) => m.status === 'active');
+  const activeHtml =
+    activeMatches.length > 0
+      ? `<section class="pg-lg-proj-section">
+          <h2>LIVE MATCHES (${activeMatches.length})</h2>
+          <div class="pg-lg-live-grid">${activeMatches.map(renderBracketMatchCard).join('')}</div>
+        </section>`
+      : '';
+
+  const championHtml =
+    snap.phase === 'complete' && snap.championName
+      ? `<section class="pg-lg-champion large">
+          <div class="pg-lg-champ-kicker">${snap.soleQualifier ? 'SOLE QUALIFIER CHAMPION' : 'CHAMPION'}</div>
+          <div class="pg-lg-champ-name">${escapeHtml(snap.championName)}</div>
+          <a class="fr-cmd-btn primary" href="/api/league/standings.csv" download="league-standings.csv">DOWNLOAD STANDINGS CSV</a>
+        </section>`
+      : '';
+
+  const standingsHtml =
+    snap.phase === 'complete' && snap.standings.length > 0
+      ? `<section class="pg-lg-proj-section">
+          <h2>FINAL STANDINGS</h2>
+          <table class="pg-lg-table">
+            <thead><tr><th>#</th><th>Trainer</th><th>Seed</th><th>Badges</th><th>Status</th></tr></thead>
+            <tbody>${snap.standings
+              .slice(0, 128)
+              .map(
+                (r) => `<tr><td>${r.rank}</td><td>${escapeHtml(r.name)}</td><td>${r.seed ?? '-'}</td><td>${r.badges}</td><td>${escapeHtml(r.status)}</td></tr>`
+              )
+              .join('')}</tbody>
+          </table>
+        </section>`
+      : '';
+
+  return `<div class="pg-lg-projector">
+    <header class="pg-lg-proj-head">
+      <div>
+        <h1>POKEGRID LEAGUE</h1>
+        <div class="pg-lg-proj-sub">${escapeHtml(snap.venue)} · ${escapeHtml(phaseBadgeText(snap))} · ${snap.players.filter((p) => !p.removed).length} players</div>
+      </div>
+      <div class="pg-lg-proj-timer-box">
+        <div class="pg-lg-proj-timer-lbl">${snap.paused ? 'PAUSED' : 'TIMER'}</div>
+        <div class="pg-league-timer">${escapeHtml(timer)}</div>
+      </div>
+    </header>
+    ${championHtml}
+    ${activeHtml}
+    <section class="pg-lg-proj-section">
+      <h2>BRACKET</h2>
+      ${renderBracketColumnsHtml(snap)}
+    </section>
+    ${standingsHtml}
+  </div>`;
+}
+
+export function leagueAdminHtml(
+  snap: LeaguePublicSnapshot,
+  nowMs: number,
+  allPlayers: Array<{ playerId: string; name: string; badges: number; qualifiedAt: number | null }> = [],
+  feedback?: string | null
+): string {
+  const timer = formatCountdown(snap.roundEndsAt, nowMs, snap.paused);
+  const startLabel = snap.phase === 'final_ready' ? 'START FINAL' : `START ROUND ${snap.currentRound || 1}`;
+  const canStart = snap.phase === 'draw_ready' || snap.phase === 'final_ready';
+  const matchRows = snap.matches
+    .filter((m) => !m.isBye && (m.playerAId || m.playerBId))
+    .map((m) => {
+      const aBtn = m.playerAId
+        ? `<button type="button" class="fr-cmd-btn" data-admin-action="set-winner" data-match-id="${escapeHtml(m.matchId)}" data-winner-id="${escapeHtml(m.playerAId)}">WIN: ${escapeHtml(m.playerAName ?? m.playerAId)}</button>`
+        : '';
+      const bBtn = m.playerBId
+        ? `<button type="button" class="fr-cmd-btn" data-admin-action="set-winner" data-match-id="${escapeHtml(m.matchId)}" data-winner-id="${escapeHtml(m.playerBId)}">WIN: ${escapeHtml(m.playerBName ?? m.playerBId)}</button>`
+        : '';
+      const restartBtn =
+        m.playerAId && m.playerBId
+          ? `<button type="button" class="fr-cmd-btn" data-admin-action="restart-match" data-match-id="${escapeHtml(m.matchId)}">RESTART</button>`
+          : '';
+      return `<div class="pg-lg-admin-row">
+        <div><strong>${escapeHtml(m.roundLabel)} #${m.slot + 1}</strong> · ${escapeHtml(m.playerAName ?? 'TBD')} vs ${escapeHtml(m.playerBName ?? 'TBD')} <span class="pg-lg-badge ${m.status}">${escapeHtml(m.status.toUpperCase())}</span></div>
+        <div class="pg-lg-admin-btns">${aBtn}${bBtn}${restartBtn}</div>
+      </div>`;
+    })
+    .join('');
+
+  const playerRows = snap.players
+    .filter((p) => !p.removed)
+    .map(
+      (p) => `<div class="pg-lg-admin-row">
+        <div>#${p.seed ?? '-'} <strong>${escapeHtml(p.name)}</strong> · ${p.badgeCount} badges · ${p.checkedIn ? 'checked in' : 'no-show'} · ${p.teamLocked ? 'locked' : 'unlocked'}</div>
+        <button type="button" class="fr-cmd-btn pg-pvp-danger" data-admin-action="remove-player" data-player-id="${escapeHtml(p.playerId)}">REMOVE</button>
+      </div>`
+    )
+    .join('');
+
+  const lateOptions = allPlayers
+    .map(
+      (p) => `<option value="${escapeHtml(p.playerId)}">${escapeHtml(p.name)} (${p.badges} badges)</option>`
+    )
+    .join('');
+
+  const auditRows = [...snap.auditLog]
+    .reverse()
+    .slice(0, 40)
+    .map(
+      (a) => `<div class="pg-lg-audit-row"><span>${new Date(a.at).toLocaleTimeString()}</span><strong>${escapeHtml(a.action)}</strong><span>${escapeHtml(a.details)}</span></div>`
+    )
+    .join('');
+
+  return `<div class="pg-lg-projector pg-lg-admin">
+    <header class="pg-lg-proj-head">
+      <div>
+        <h1>LEAGUE ORGANISER CONTROLS</h1>
+        <div class="pg-lg-proj-sub">${escapeHtml(snap.venue)} · ${escapeHtml(phaseBadgeText(snap))}</div>
+      </div>
+      <div class="pg-lg-proj-timer-box">
+        <div class="pg-league-timer">${escapeHtml(timer)}</div>
+      </div>
+    </header>
+    ${feedback ? `<div class="pg-lg-notice qual">${escapeHtml(feedback)}</div>` : ''}
+    <section class="pg-lg-proj-section">
+      <h2>FLOW CONTROLS</h2>
+      <div class="pg-lg-admin-btns">
+        <button type="button" class="fr-cmd-btn primary" data-admin-action="cutoff" ${snap.phase === 'idle' ? '' : 'disabled'}>FREEZE CUTOFF</button>
+        <button type="button" class="fr-cmd-btn" data-admin-action="add-next-best" ${snap.phase === 'checkin' || snap.phase === 'team_select' ? '' : 'disabled'}>ADD NEXT BEST</button>
+        <button type="button" class="fr-cmd-btn" data-admin-action="open-team-select" ${snap.phase === 'checkin' ? '' : 'disabled'}>OPEN TEAM LOCK</button>
+        <button type="button" class="fr-cmd-btn" data-admin-action="draw" ${snap.phase === 'checkin' || snap.phase === 'team_select' ? '' : 'disabled'}>DRAW BRACKET</button>
+        <button type="button" class="fr-cmd-btn primary" data-admin-action="start-round" ${canStart ? '' : 'disabled'}>${escapeHtml(startLabel)}</button>
+        <button type="button" class="fr-cmd-btn" data-admin-action="${snap.paused ? 'resume' : 'pause'}">${snap.paused ? 'RESUME' : 'PAUSE'}</button>
+        <a class="fr-cmd-btn" href="/league" target="_blank" rel="noopener">PROJECTOR</a>
+        <a class="fr-cmd-btn" href="/api/league/standings.csv" download="league-standings.csv">CSV EXPORT</a>
+      </div>
+      <div class="pg-lg-admin-late">
+        <select id="pg-lg-late-select" class="pg-join-input">${lateOptions || '<option value="">Load players first</option>'}</select>
+        <button type="button" class="fr-cmd-btn" data-admin-action="add-late">ADD LATE PLAYER</button>
+      </div>
+    </section>
+    <section class="pg-lg-proj-section">
+      <h2>MATCHES</h2>
+      ${matchRows || '<div class="pg-lg-empty">No drawn matches yet.</div>'}
+    </section>
+    <section class="pg-lg-proj-section">
+      <h2>PLAYERS (${snap.players.filter((p) => !p.removed).length})</h2>
+      ${playerRows || '<div class="pg-lg-empty">No league entrants yet.</div>'}
+    </section>
+    <section class="pg-lg-proj-section">
+      <h2>AUDIT LOG</h2>
+      <div class="pg-lg-audit-list">${auditRows || '<div class="pg-lg-empty">No actions logged yet.</div>'}</div>
+    </section>
+  </div>`;
+}
+
+export function menuModalHtml(view: {
+  badgesEarned: number;
+  badgesRequired: number;
+  leagueQualified: boolean;
+  pocketActive: boolean;
+  gpsLabel?: string;
+}): string {
+  const leagueHint = view.leagueQualified
+    ? 'Qualified — check in / bracket'
+    : `${view.badgesEarned}/${view.badgesRequired} badges to qualify`;
+  return `
+    <div class="pg-sheet-modal">
+      <div class="pg-pvp-head">
+        <strong>MENU</strong>
+        <button type="button" class="fr-cmd-btn pg-tap-target" id="fr-modal-close">CLOSE</button>
+      </div>
+      <div class="pg-menu-grid">
+        <button type="button" class="pg-menu-item" data-menu-action="party">
+          <strong>Team</strong>
+          <span>Reorder, summary &amp; moves</span>
+        </button>
+        <button type="button" class="pg-menu-item" data-menu-action="bag">
+          <strong>Bag</strong>
+          <span>Potions, revives &amp; balls</span>
+        </button>
+        <button type="button" class="pg-menu-item" data-menu-action="map">
+          <strong>Map</strong>
+          <span>Gyms, centres &amp; your location</span>
+        </button>
+        <button type="button" class="pg-menu-item" data-menu-action="pvp">
+          <strong>Nearby players</strong>
+          <span>Challenge trainers near you</span>
+        </button>
+        <button type="button" class="pg-menu-item" data-menu-action="trainer">
+          <strong>Trainer card</strong>
+          <span>Badges &amp; trainer style</span>
+        </button>
+        <button type="button" class="pg-menu-item ${view.leagueQualified ? 'highlight' : ''}" data-menu-action="league">
+          <strong>League</strong>
+          <span>${escapeHtml(leagueHint)}</span>
+        </button>
+        <button type="button" class="pg-menu-item" data-menu-action="pocket">
+          <strong>${view.pocketActive ? 'Exit pocket mode' : 'Pocket mode'}</strong>
+          <span>${view.gpsLabel ? escapeHtml(view.gpsLabel) : 'Dim screen & keep GPS awake'}</span>
+        </button>
+        <button type="button" class="pg-menu-item" data-menu-action="help">
+          <strong>Help</strong>
+          <span>Name, code, helpdesk &amp; fix stuck game</span>
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+export function mapModalHtml(view: { points: CampusMapData }): string {
+  const { points } = view;
+  const grassSvg = points.grassCells
+    .map(
+      (c) => `<rect x="${c.x.toFixed(1)}" y="${c.y.toFixed(1)}" width="${c.w.toFixed(1)}" height="${c.h.toFixed(1)}" fill="#86efac" />`
+    )
+    .join('');
+
+  const centresSvg = points.centres
+    .map(
+      (c) => `<g class="pg-map-centre" transform="translate(${c.x.toFixed(1)}, ${c.y.toFixed(1)})">
+        <circle r="4.2" fill="#dc2626" stroke="#111827" stroke-width="0.9" />
+        <path d="M-2,0 H2 M0,-2 V2" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round" />
+      </g>`
+    )
+    .join('');
+
+  const gymsSvg = points.gyms
+    .map((g) => {
+      const fill = g.state === 'done' ? '#15803d' : g.state === 'cooldown' ? '#d97706' : '#1d4ed8';
+      const glyph = g.state === 'done' ? '✓' : g.state === 'cooldown' ? '!' : 'G';
+      return `<g class="pg-map-gym ${g.state}" transform="translate(${g.x.toFixed(1)}, ${g.y.toFixed(1)})">
+        <rect x="-4.2" y="-4.2" width="8.4" height="8.4" rx="1.8" fill="${fill}" stroke="#111827" stroke-width="0.9" />
+        <text y="1.7" text-anchor="middle" fill="#ffffff" font-size="4.8" font-weight="900">${glyph}</text>
+      </g>`;
+    })
+    .join('');
+
+  const playerSvg = `<g class="pg-map-you" transform="translate(${points.player.x.toFixed(1)}, ${points.player.y.toFixed(1)}) rotate(${points.player.facingDeg})">
+    <circle r="4.8" fill="#fef08a" stroke="#111827" stroke-width="1.1" />
+    <path d="M0,-3.4 L2.6,2.4 L0,1.2 L-2.6,2.4 Z" fill="#111827" />
+  </g>`;
+
+  const gymRows = points.gyms
+    .map((g) => {
+      const badgeText =
+        g.state === 'done' ? 'DONE' : g.state === 'cooldown' ? formatShortCooldown(g.cooldownSec) : 'READY';
+      return `<div class="pg-map-row">
+        <div class="pg-map-row-main">
+          <strong>${escapeHtml(g.name)}</strong>
+          <span>${g.distM}m away</span>
+        </div>
+        <span class="pg-map-pill ${g.state}">${badgeText}</span>
+      </div>`;
+    })
+    .join('');
+
+  const centreRows = points.centres
+    .map(
+      (c) => `<div class="pg-map-row">
+        <div class="pg-map-row-main">
+          <strong>${escapeHtml(c.name)}</strong>
+          <span>${c.distM}m away</span>
+        </div>
+        <span class="pg-map-pill centre">CENTRE</span>
+      </div>`
+    )
+    .join('');
+
+  return `
+    <div class="pg-sheet-modal pg-map-modal">
+      <div class="pg-pvp-head">
+        <strong>CAMPUS MAP</strong>
+        <button type="button" class="fr-cmd-btn pg-tap-target" id="fr-modal-close">CLOSE</button>
+      </div>
+      <div class="pg-map-svg-wrap">
+        <svg viewBox="0 0 100 100" class="pg-map-svg" role="img" aria-label="Campus map showing gyms, centres, and your position">
+          <rect x="0" y="0" width="100" height="100" fill="#fef9c3" />
+          ${grassSvg}
+          ${centresSvg}
+          ${gymsSvg}
+          ${playerSvg}
+        </svg>
+      </div>
+      <div class="pg-map-legend">
+        <span class="pg-map-pill ready">G READY</span>
+        <span class="pg-map-pill cooldown">! COOLDOWN</span>
+        <span class="pg-map-pill done">✓ DONE</span>
+        <span class="pg-map-pill centre">+ CENTRE</span>
+        <span class="pg-map-pill you">▲ YOU</span>
+      </div>
+      <div class="pg-map-list">
+        ${gymRows}
+        ${centreRows}
+      </div>
+    </div>
+  `;
+}
+
+export function helpModalHtml(view: {
+  playerName: string;
+  eventCode: string | null;
+  helpdeskLocation: string;
+  online: boolean;
+  badgesEarned: number;
+  badgesRequired: number;
+}): string {
+  const codeText = view.eventCode && view.eventCode.trim().length > 0 ? view.eventCode.trim().toUpperCase() : 'Unavailable';
+  return `
+    <div class="pg-sheet-modal pg-help-modal">
+      <div class="pg-pvp-head">
+        <strong>HELP</strong>
+        <button type="button" class="fr-cmd-btn pg-tap-target" id="fr-modal-close">CLOSE</button>
+      </div>
+      <div class="pg-help-cards">
+        <div class="pg-help-row"><span>TRAINER NAME</span><strong>${escapeHtml(view.playerName)}</strong></div>
+        <div class="pg-help-row"><span>YOUR CODE</span><strong class="pg-help-code">${escapeHtml(codeText)}</strong></div>
+        <div class="pg-help-row"><span>HELPDESK</span><strong>${escapeHtml(view.helpdeskLocation)}</strong></div>
+        <div class="pg-help-row"><span>STATUS</span><strong>${view.online ? 'Online' : 'Offline'} · ${view.badgesEarned}/${view.badgesRequired} badges</strong></div>
+      </div>
+      <p class="pg-help-note">Keep this code private so only you can recover your save on a new phone.</p>
+      <div class="pg-help-actions">
+        <button type="button" class="fr-cmd-btn primary pg-tap-target pg-help-stuck-btn" id="pg-help-stuck-btn">My game is stuck</button>
       </div>
     </div>
   `;

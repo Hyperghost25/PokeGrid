@@ -799,12 +799,43 @@ def compile_c_file(src_path: Path, is_decomp_c: bool) -> Path:
         elif src_path.name == "battle_main.c":
             c_txt = c_bytes.decode("utf-8")
             c_txt = "extern unsigned char gHostCustomEnemy;\n" + c_txt
+            c_txt, n_pvp_decl = re.subn(
+                r"extern\s+u8\s+FrWasm_IsPvpActive\s*\(\s*void\s*\)\s*;",
+                "",
+                c_txt,
+            )
+            assert n_pvp_decl == 1, f"Expected 1 FrWasm_IsPvpActive decl in battle_main.c, got {n_pvp_decl}"
+            c_txt, n_pvp_use = re.subn(
+                r"&&\s*!\s*FrWasm_IsPvpActive\s*\(\s*\)",
+                "",
+                c_txt,
+            )
+            assert n_pvp_use == 1, f"Expected 1 FrWasm_IsPvpActive use in battle_main.c, got {n_pvp_use}"
             c_txt, n_custom = re.subn(
                 r"CreateNPCTrainerParty\(&gEnemyParty\[0\],\s*gTrainerBattleOpponent_A\);",
                 "if (!gHostCustomEnemy) CreateNPCTrainerParty(&gEnemyParty[0], gTrainerBattleOpponent_A);",
                 c_txt,
             )
             assert n_custom == 1, f"Expected 1 CreateNPCTrainerParty patch match in battle_main.c, got {n_custom}"
+            c_bytes = c_txt.encode("utf-8")
+        elif src_path.name == "battle_controller_opponent.c":
+            c_txt = c_bytes.decode("utf-8")
+            c_txt, n_act = re.subn(
+                r"extern\s+u8\s+FrWasm_IsPvpActive\s*\(\s*void\s*\)\s*;\s*"
+                r"extern\s+s32\s+FrWasm_ConsumePvpEnemyAction\s*\([^)]*\)\s*;\s*"
+                r"if\s*\(\s*FrWasm_IsPvpActive\s*\(\s*\)\s*\)\s*\{[^}]*\{[^}]*\}[^}]*\}\s*else",
+                "",
+                c_txt,
+            )
+            assert n_act == 1, f"Expected 1 FrWasm_ConsumePvpEnemyAction block in battle_controller_opponent.c, got {n_act}"
+            c_txt, n_sw = re.subn(
+                r"extern\s+u8\s+FrWasm_IsPvpActive\s*\(\s*void\s*\)\s*;\s*"
+                r"extern\s+s32\s+FrWasm_ConsumePvpEnemySwitch\s*\([^)]*\)\s*;\s*"
+                r"if\s*\(\s*FrWasm_IsPvpActive\s*\(\s*\)\s*\)\s*\{[^}]*\}\s*else",
+                "",
+                c_txt,
+            )
+            assert n_sw == 1, f"Expected 1 FrWasm_ConsumePvpEnemySwitch block in battle_controller_opponent.c, got {n_sw}"
             c_bytes = c_txt.encode("utf-8")
         elif src_path.name == "battle_ai_script_commands.c":
             c_txt = c_bytes.decode("utf-8")
@@ -818,7 +849,7 @@ def compile_c_file(src_path: Path, is_decomp_c: bool) -> Path:
             c_bytes = c_txt.encode("utf-8")
         elif src_path.name == "battle_script_commands.c":
             c_txt = c_bytes.decode("utf-8")
-            c_txt = "extern unsigned int gHostXpMultiplier;\nextern unsigned int gHostLevelCap;\n" + c_txt
+            c_txt = "extern unsigned int gHostXpMultiplier;\nextern unsigned int gHostLevelCap;\nextern unsigned char gHostGuaranteedCatch;\n" + c_txt
             # Avoid negative array index UB on ITEM_MASTER_BALL in Cmd_handleballthrow
             c_txt, n_ball = re.subn(
                 r"ballMultiplier\s*=\s*sBallCatchBonuses\[gLastUsedItem\s*-\s*2\];",
@@ -826,6 +857,13 @@ def compile_c_file(src_path: Path, is_decomp_c: bool) -> Path:
                 c_txt,
             )
             assert n_ball == 1, f"Expected 1 sBallCatchBonuses patch match in battle_script_commands.c, got {n_ball}"
+            # Spec 09: Guaranteed tutorial catch (regular ball always succeeds with 3 shakes)
+            c_txt, n_gc = re.subn(
+                r"if\s*\(\s*odds\s*>\s*254\s*\)",
+                "if (odds > 254 || gHostGuaranteedCatch)",
+                c_txt,
+            )
+            assert n_gc == 1, f"Expected 1 odds > 254 patch match in battle_script_commands.c, got {n_gc}"
             # Spec 06: Apply host XP multiplier after base calculatedExp computation
             c_txt, n_exp = re.subn(
                 r"(calculatedExp\s*=\s*gSpeciesInfo\[gBattleMons\[gBattlerFainted\]\.species\]\.expYield\s*\*\s*gBattleMons\[gBattlerFainted\]\.level\s*/\s*7;)",
@@ -1325,8 +1363,6 @@ const u8 Text_MonSentToBoxBillsBoxFull[] = _("BOX “{STR_VAR_3}” on\\nBILL'S 
         "--export=fr_set_bag_item",
         "--export=fr_start_wild_battle",
         "--export=fr_start_trainer_battle",
-        "--export=fr_start_pvp_battle",
-        "--export=fr_submit_enemy_action",
         "--export=fr_step_frame",
         "--export=fr_step_until_input",
         "--export=fr_get_framebuffer_ptr",
@@ -1357,6 +1393,7 @@ const u8 Text_MonSentToBoxBillsBoxFull[] = _("BOX “{STR_VAR_3}” on\\nBILL'S 
         "--export=fr_set_xp_multiplier",
         "--export=fr_set_level_cap",
         "--export=fr_set_custom_enemy",
+        "--export=fr_set_guaranteed_catch",
         "--export=fr_get_pokedex_caught",
         "--export=fr_set_pokedex_caught",
         "--export=fr_is_forced_switch",

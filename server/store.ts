@@ -1,9 +1,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { EventCodeEntry, PlayerRecord, RejectedSaveEntry } from '../shared/protocol.ts';
+import type {
+  AuditEntry,
+  EventCodeEntry,
+  EventState,
+  GymStatsEntry,
+  PersistedLeagueState,
+  PersistedPvpMatch,
+  PlayerRecord,
+  RejectedSaveEntry,
+} from '../shared/protocol.ts';
 
 export const DEFAULT_BACKUP_INTERVAL_MS = 5 * 60 * 1000;
 const MAX_REJECTED_SAVES = 200;
+const MAX_AUDIT_LOG = 2000;
 
 export interface JsonStoreOptions {
   filePath: string;
@@ -17,6 +27,23 @@ interface PersistedEnvelope {
   players?: Record<string, PlayerRecord>;
   eventCodes?: Record<string, EventCodeEntry>;
   rejectedSaves?: RejectedSaveEntry[];
+  pvpMatches?: Record<string, PersistedPvpMatch>;
+  league?: PersistedLeagueState | null;
+  eventState?: EventState | null;
+  auditLog?: AuditEntry[];
+}
+
+function defaultEventState(): EventState {
+  return {
+    released: false,
+    releasedAt: null,
+    paused: false,
+    pauseReason: null,
+    xpMultiplierOverride: null,
+    cutoffOverride: null,
+    gymCodeOverrides: {},
+    gymStats: {},
+  };
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -42,7 +69,11 @@ export class JsonStore {
   private readonly backupIntervalMs: number;
   private readonly players = new Map<string, PlayerRecord>();
   private readonly eventCodes = new Map<string, EventCodeEntry>();
+  private readonly pvpMatches = new Map<string, PersistedPvpMatch>();
   private rejectedSaves: RejectedSaveEntry[] = [];
+  private auditLog: AuditEntry[] = [];
+  private eventState: EventState = defaultEventState();
+  private leagueState: PersistedLeagueState | null = null;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private backupTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -66,7 +97,11 @@ export class JsonStore {
   public load(): void {
     this.players.clear();
     this.eventCodes.clear();
+    this.pvpMatches.clear();
     this.rejectedSaves = [];
+    this.auditLog = [];
+    this.eventState = defaultEventState();
+    this.leagueState = null;
     if (!fs.existsSync(this.filePath)) return;
 
     const latestBackup = this.getLatestBackupPath();
@@ -119,6 +154,42 @@ export class JsonStore {
 
     if (Array.isArray(env.rejectedSaves)) {
       this.rejectedSaves = env.rejectedSaves.slice(-MAX_REJECTED_SAVES);
+    }
+
+    if (env.pvpMatches !== undefined && isPlainObject(env.pvpMatches)) {
+      for (const [matchId, match] of Object.entries(env.pvpMatches)) {
+        if (match && typeof match === 'object' && typeof match.matchId === 'string') {
+          this.pvpMatches.set(matchId, match);
+        }
+      }
+    }
+
+    if (env.league !== undefined && env.league !== null && isPlainObject(env.league)) {
+      this.leagueState = env.league;
+    }
+
+    if (Array.isArray(env.auditLog)) {
+      this.auditLog = env.auditLog.slice(-MAX_AUDIT_LOG);
+    }
+
+    if (env.eventState && isPlainObject(env.eventState)) {
+      const es = env.eventState as Partial<EventState>;
+      this.eventState = {
+        released: Boolean(es.released),
+        releasedAt: typeof es.releasedAt === 'number' ? es.releasedAt : null,
+        paused: Boolean(es.paused),
+        pauseReason: typeof es.pauseReason === 'string' ? es.pauseReason : null,
+        xpMultiplierOverride: typeof es.xpMultiplierOverride === 'number' ? es.xpMultiplierOverride : null,
+        cutoffOverride: typeof es.cutoffOverride === 'string' ? es.cutoffOverride : null,
+        gymCodeOverrides:
+          es.gymCodeOverrides && isPlainObject(es.gymCodeOverrides)
+            ? (es.gymCodeOverrides as Record<string, string>)
+            : {},
+        gymStats:
+          es.gymStats && isPlainObject(es.gymStats)
+            ? (es.gymStats as Record<string, GymStatsEntry>)
+            : {},
+      };
     }
   }
 
@@ -180,6 +251,76 @@ export class JsonStore {
     return [...this.rejectedSaves];
   }
 
+  public getPvpMatch(matchId: string): PersistedPvpMatch | undefined {
+    return this.pvpMatches.get(matchId);
+  }
+
+  public setPvpMatch(match: PersistedPvpMatch): void {
+    this.pvpMatches.set(match.matchId, match);
+  }
+
+  public deletePvpMatch(matchId: string): void {
+    this.pvpMatches.delete(matchId);
+  }
+
+  public getAllPvpMatches(): PersistedPvpMatch[] {
+    return Array.from(this.pvpMatches.values());
+  }
+
+  public deletePlayer(playerId: string): boolean {
+    const rec = this.players.get(playerId);
+    if (!rec) return false;
+    this.players.delete(playerId);
+    if (rec.eventCode) {
+      this.eventCodes.delete(rec.eventCode);
+    }
+    return true;
+  }
+
+  public reassignPlayerEventCode(playerId: string, oldCode: string | undefined, newCode: string, now = Date.now()): void {
+    if (oldCode) {
+      this.eventCodes.delete(oldCode);
+    }
+    this.eventCodes.set(newCode, {
+      code: newCode,
+      playerId,
+      createdAt: now,
+      claimedAt: now,
+    });
+  }
+
+  public recordAudit(entry: AuditEntry): void {
+    this.auditLog.push(entry);
+    if (this.auditLog.length > MAX_AUDIT_LOG) {
+      this.auditLog.splice(0, this.auditLog.length - MAX_AUDIT_LOG);
+    }
+  }
+
+  public getAuditLog(): AuditEntry[] {
+    return [...this.auditLog];
+  }
+
+  public getEventState(): EventState {
+    return this.eventState;
+  }
+
+  public recordGymBattleResult(gymId: string, won: boolean): void {
+    this.eventState.gymStats = this.eventState.gymStats ?? {};
+    const cur = this.eventState.gymStats[gymId] ?? { battles: 0, wins: 0, losses: 0 };
+    cur.battles += 1;
+    if (won) cur.wins += 1;
+    else cur.losses += 1;
+    this.eventState.gymStats[gymId] = cur;
+  }
+
+  public getLeagueState(): PersistedLeagueState | null {
+    return this.leagueState;
+  }
+
+  public setLeagueState(state: PersistedLeagueState | null): void {
+    this.leagueState = state;
+  }
+
   private serialize(): string {
     return JSON.stringify({
       version: 1,
@@ -187,6 +328,10 @@ export class JsonStore {
       players: Object.fromEntries(this.players),
       eventCodes: Object.fromEntries(this.eventCodes),
       rejectedSaves: this.rejectedSaves,
+      pvpMatches: Object.fromEntries(this.pvpMatches),
+      league: this.leagueState,
+      eventState: this.eventState,
+      auditLog: this.auditLog,
     });
   }
 

@@ -23,7 +23,6 @@ import {
 export interface WasmBattleStageCallbacks {
   onNeedBag: () => void;
   onNeedSwitch: () => void;
-  onNeedEnemyAction?: () => void;
   onBattleFinished: (outcome: BattleOutcome) => void;
 }
 
@@ -52,7 +51,6 @@ export class WasmBattleStage {
   private heldKeys = 0;
   private queuedNewKeys = 0;
   private pausedForModal = false;
-  private waitingForEnemy = false;
   private fastForward = false;
   private mounted = false;
   private ended = false;
@@ -346,11 +344,6 @@ export class WasmBattleStage {
     this.syncLowerHud(true);
   }
 
-  public submitEnemyAction(kind: 0 | 1 | 2, idx: number): void {
-    this.wasm.submitEnemyAction(kind, idx);
-    this.waitingForEnemy = false;
-  }
-
   public unmount(): void {
     this.mounted = false;
     this.sound.wasmAudio.setBattleEngine(null);
@@ -543,14 +536,6 @@ export class WasmBattleStage {
       this.callbacks.onNeedSwitch();
       return true;
     }
-    if (inputState === HostInputMode.ENEMY_WAIT) {
-      if (!this.waitingForEnemy) {
-        this.waitingForEnemy = true;
-        this.callbacks.onNeedEnemyAction?.();
-      }
-      return false;
-    }
-    this.waitingForEnemy = false;
     return false;
   }
 }
