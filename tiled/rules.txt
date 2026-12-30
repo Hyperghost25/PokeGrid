@@ -1,0 +1,2 @@
+# Tiled Automapping rules index for TileWalk (Pallet Town tileset)
+# Add rule_*.tmj files here when customising road edges or building placements in Tiled.

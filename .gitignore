@@ -1,0 +1,44 @@
+# Python & Node environments
+.venv/
+__pycache__/
+*.py[cod]
+client/node_modules/
+client/dist/
+client/.cert/
+/package-lock.json
+.vscode/
+
+# External pokefirered repository (cloned locally by init.sh, never committed)
+pokefirered/
+
+# Copyrighted / third-party assets extracted from pokefirered (generated locally by init.sh)
+client/public/data/
+client/public/assets/audio/
+client/public/assets/ui/*/
+!client/public/assets/ui/v2/
+assets/processed/hud/*/
+
+# Reference screenshots & PDFs
+assets/examples/
+assets/hud_examples/
+assets/*_preview.png
+assets/ASSET_REQUESTS.pdf
+assets/HUD_UI_REQUESTS.pdf
+assets/UI_REDESIGN_REQUESTS.pdf
+assets/ONBOARDING_CUSTOMIZATION_UI_REQUESTS.pdf
+assets/CHARACTER_CUSTOMIZATION_SPRITE_REQUESTS.pdf
+UI_STAGES_SCREENSHOTS.pdf
+
+# Tiled atlases & generated map artifacts (built locally from pokefirered / OSM / satellite)
+tiled/pokefirered_*.png
+tiled/pokefirered_*.tsj
+tiled/*.tmj
+home_test_map.geojson
+home_*.png
+validation_report.png
+
+# Downloaded map, satellite imagery & runtime world data (generated locally by init.sh)
+data/
+cache/
+client/public/world.json
+client/public/assets/real_satellite_overlay.png

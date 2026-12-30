@@ -1,0 +1,112 @@
+{
+  "version": "1.0",
+  "art_direction": {
+    "style_anchor": "Crisp 16-bit GBA / Nintendo DS pixel art UI style (Pokemon FireRed & HeartGold), sharp dark pixel outlines, bright daytime UI palette, strictly flat 2D orthographic UI view, zero anti-aliasing blur, zero 3D perspective skew, zero drop shadow outside frame.",
+    "palette": {
+      "ui_outline": "#231F20",
+      "frame_cream": "#FFFCE0",
+      "frame_blue": "#2878C8",
+      "battle_teal": "#2B526B",
+      "battle_gold": "#D8B048",
+      "party_teal": "#3090B8",
+      "hp_green": "#70F8A8",
+      "exp_cyan": "#40C8F8"
+    },
+    "chroma_key_hex": "#FF00FF",
+    "grid_divider_hex": "#00FFFF"
+  },
+  "assets": [
+    {
+      "asset_id": "ui_window_dialogue",
+      "role": "ui_9slice_panel",
+      "raw_path": "assets/raw/ui_window_dialogue.png",
+      "processed_path": "assets/processed/ui_window_dialogue.png",
+      "target_size": [48, 48],
+      "source_ref": "pokefirered/graphics/text_window/type1.png + stdpal_2.pal"
+    },
+    {
+      "asset_id": "ui_zone_banner",
+      "role": "ui_banner_frame",
+      "raw_path": "assets/raw/ui_zone_banner.png",
+      "processed_path": "assets/processed/ui_zone_banner.png",
+      "target_size": [128, 32],
+      "source_ref": "pokefirered/graphics/text_window/std.png + stdpal_3.pal (map_name_popup.c)"
+    },
+    {
+      "asset_id": "ui_battle_textbox",
+      "role": "ui_panel_frame",
+      "raw_path": "assets/raw/ui_battle_textbox.png",
+      "processed_path": "assets/processed/ui_battle_textbox.png",
+      "target_size": [240, 48],
+      "source_ref": "pokefirered/graphics/battle_interface/textbox.png + textbox.bin + textbox1.pal"
+    },
+    {
+      "asset_id": "ui_healthbox_player",
+      "role": "ui_hud_card",
+      "raw_path": "assets/raw/ui_healthbox_player.png",
+      "processed_path": "assets/processed/ui_healthbox_player.png",
+      "target_size": [104, 40],
+      "source_ref": "pokefirered/graphics/battle_interface/healthbox_singles_player.png + healthbox.pal"
+    },
+    {
+      "asset_id": "ui_healthbox_enemy",
+      "role": "ui_hud_card",
+      "raw_path": "assets/raw/ui_healthbox_enemy.png",
+      "processed_path": "assets/processed/ui_healthbox_enemy.png",
+      "target_size": [104, 32],
+      "source_ref": "pokefirered/graphics/battle_interface/healthbox_singles_opponent.png + healthbox.pal"
+    },
+    {
+      "asset_id": "ui_party_slot",
+      "role": "ui_hud_card",
+      "raw_path": "assets/raw/ui_party_slot.png",
+      "processed_path": "assets/processed/ui_party_slot.png",
+      "target_size": [144, 26],
+      "source_ref": "pokefirered/graphics/party_menu/bg.png + pokeball.png"
+    },
+    {
+      "asset_id": "ui_capsules_4x1",
+      "role": "ui_icon_grid",
+      "raw_path": "assets/raw/ui_capsules_4x1.png",
+      "processed_path": "assets/processed/ui_capsules_4x1.png",
+      "grid": [4, 1],
+      "cell_names": ["standard", "great", "ultra", "master"],
+      "cell_target_size": [24, 24],
+      "target_size": [96, 24],
+      "source_ref": "pokefirered/graphics/interface/ball/{poke,great,ultra,master}.png"
+    },
+    {
+      "asset_id": "ui_status_badges_6x1",
+      "role": "ui_icon_grid",
+      "raw_path": "assets/raw/ui_status_badges_6x1.png",
+      "processed_path": "assets/processed/ui_status_badges_6x1.png",
+      "grid": [6, 1],
+      "cell_names": ["psn", "par", "slp", "frz", "brn", "fnt"],
+      "cell_target_size": [24, 12],
+      "target_size": [144, 12],
+      "source_ref": "pokefirered/graphics/interface/status_icons.png"
+    },
+    {
+      "asset_id": "ui_overworld_buttons_4x1",
+      "role": "ui_icon_grid",
+      "raw_path": "assets/raw/ui_overworld_buttons_4x1.png",
+      "processed_path": "assets/processed/ui_overworld_buttons_4x1.png",
+      "grid": [4, 1],
+      "cell_names": ["party", "bag", "trainer", "compass"],
+      "cell_target_size": [32, 32],
+      "target_size": [128, 32],
+      "source_ref": "pokefirered/graphics/interface/{bag_male,red_arrow}.png + party_menu/pokeball.png + region_map/player_icon_red.png"
+    },
+    {
+      "asset_id": "ui_gym_badges_4x1",
+      "role": "ui_icon_grid",
+      "raw_path": "assets/raw/ui_gym_badges_4x1.png",
+      "processed_path": "assets/processed/ui_gym_badges_4x1.png",
+      "grid": [4, 1],
+      "cell_names": ["flame", "tide", "leaf", "spark"],
+      "cell_target_size": [24, 24],
+      "target_size": [96, 24],
+      "source_ref": "pokefirered/graphics/trainer_card/badges.png"
+    }
+  ]
+}
