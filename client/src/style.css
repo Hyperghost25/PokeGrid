@@ -2735,11 +2735,25 @@ canvas {
 
   .pg-lab-frame {
     width: 100%;
+    max-width: 100vw;
     height: 100dvh;
     max-height: 100dvh;
     border-radius: 0;
     border-left: 0;
     border-right: 0;
+    overflow-x: hidden;
+  }
+
+  .pg-locker-layout,
+  .pg-locker-preview-pane,
+  .pg-locker-controls-pane,
+  .pg-card-stand,
+  .pg-walk-sync-dock,
+  .pg-locker-section,
+  .pg-locker-name-bar {
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
   }
 
   .pg-lab-topbar {
@@ -2789,7 +2803,7 @@ canvas {
   }
 
   .pg-locker-name-bar input {
-    min-width: 140px;
+    min-width: 90px;
     min-height: 44px;
     font-size: 14px;
   }
