@@ -5,6 +5,9 @@
 import type { BattleSoundEngine } from './soundEngine.ts';
 import type { FireRedWasmEngine } from '../wasm/fireredWasmClient.ts';
 
+const CHUNK_FRAMES = 2048;
+const MAX_LOOKAHEAD_SEC = 0.25;
+
 export class WasmAudioStream {
   private readonly wasm: FireRedWasmEngine;
   private readonly sound: BattleSoundEngine;
@@ -35,32 +38,41 @@ export class WasmAudioStream {
         this.gain.gain.value = 0;
         return;
       }
+      if (ctx.state !== 'running') {
+        this.nextTime = ctx.currentTime + 0.02;
+        return;
+      }
       this.gain.gain.value = 0.85;
-      // Render 100 ms chunks ahead of the audio clock to avoid underruns.
-      const chunkFrames = Math.floor(ctx.sampleRate * 0.1);
-      if (this.nextTime < ctx.currentTime) this.nextTime = ctx.currentTime + 0.01;
-      const pcm = this.wasm.renderAudio(ctx.sampleRate, chunkFrames);
-      const frames = Math.min(chunkFrames, pcm.length >> 1);
-      if (frames <= 0) return;
-
-      const buf = ctx.createBuffer(2, frames, ctx.sampleRate);
-      const left = buf.getChannelData(0);
-      const right = buf.getChannelData(1);
-      for (let i = 0; i < frames; i++) {
-        left[i] = pcm[i * 2] ?? 0;
-        right[i] = pcm[i * 2 + 1] ?? 0;
+      if (this.nextTime < ctx.currentTime) {
+        this.nextTime = ctx.currentTime + 0.01;
       }
 
-      const src = ctx.createBufferSource();
-      src.buffer = buf;
-      src.connect(this.gain);
-      this.activeSources.add(src);
-      src.onended = () => {
-        this.activeSources.delete(src);
-        src.disconnect();
-      };
-      src.start(this.nextTime);
-      this.nextTime += frames / ctx.sampleRate;
+      // Keep at most MAX_LOOKAHEAD_SEC queued ahead of the audio clock so chunks
+      // never race ahead of real time or pile up into glitchy overlaps.
+      while (this.nextTime < ctx.currentTime + MAX_LOOKAHEAD_SEC) {
+        const pcm = this.wasm.renderAudio(ctx.sampleRate, CHUNK_FRAMES);
+        const frames = Math.min(CHUNK_FRAMES, pcm.length >> 1);
+        if (frames <= 0) break;
+
+        const buf = ctx.createBuffer(2, frames, ctx.sampleRate);
+        const left = buf.getChannelData(0);
+        const right = buf.getChannelData(1);
+        for (let i = 0; i < frames; i++) {
+          left[i] = pcm[i * 2] ?? 0;
+          right[i] = pcm[i * 2 + 1] ?? 0;
+        }
+
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(this.gain);
+        this.activeSources.add(src);
+        src.onended = () => {
+          this.activeSources.delete(src);
+          src.disconnect();
+        };
+        src.start(this.nextTime);
+        this.nextTime += frames / ctx.sampleRate;
+      }
     };
 
     schedule();
