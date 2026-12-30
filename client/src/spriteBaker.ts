@@ -543,11 +543,29 @@ export class SpriteBaker {
     for (const hid of ['beret', 'cone', 'tophat', 'banana', 'propeller', 'magikarp', 'frog', 'tinfoil'] as const) {
       this.registerLayerImg(`walk_hat_${hid}`, `/assets/ui/v2/layers/walk_hat_${hid}.png`);
     }
-    this.registerLayerImg('card_base_ace', '/assets/ui/v2/layers/card_base_ace.png');
-    this.registerLayerImg('card_base_girl_ace', '/assets/ui/v2/layers/card_base_girl_ace.png');
+    this.registerLayerImg('card_base_boy', '/assets/ui/v2/layers/card_base_boy.png');
+    this.registerLayerImg('card_base_girl', '/assets/ui/v2/layers/card_base_girl.png');
+    TOP_OPTIONS.forEach((t) => {
+      this.registerLayerImg(`card_top_${t.id}`, `/assets/ui/v2/layers/card_top_${t.id}.png`);
+    });
+    BOTTOM_OPTIONS.forEach((b) => {
+      this.registerLayerImg(`card_bottom_${b.id}`, `/assets/ui/v2/layers/card_bottom_${b.id}.png`);
+    });
     HAIR_OPTIONS.forEach((h) => {
       this.registerLayerImg(`card_hair_${h.id}`, `/assets/ui/v2/layers/card_hair_${h.id}.png`);
     });
+    for (const mid of [
+      'glasses',
+      'shades',
+      'headphones',
+      'bandana',
+      'scarf',
+      'backpack',
+      'halo',
+      'horns',
+    ] as const) {
+      this.registerLayerImg(`card_misc_${mid}`, `/assets/ui/v2/layers/card_misc_${mid}.png`);
+    }
     for (const hid of [
       'cap',
       'beanie',
@@ -641,16 +659,20 @@ export class SpriteBaker {
       bakedWalkCanvas = recolorLegacyWalkSheet(this.legacyWalkImg, profile);
     }
 
-    // 2. Full-Body Card Portrait Canvas (160x224: Base -> Hair -> Hat)
+    // 2. Full-Body Card Portrait Canvas (160x224: Base -> Bottom -> Top -> Hair -> Misc)
     const cardBase =
       modularOverrides?.cardBase ??
-      this.getReadyImg(profile.gender === 'girl' ? 'card_base_girl_ace' : 'card_base_ace') ??
-      this.getReadyImg('card_base_ace');
-    const cardHair = modularOverrides?.walkHair ? undefined : this.getReadyImg(`card_hair_${profile.hairId}`);
-    const cardHat =
+      this.getReadyImg(profile.gender === 'girl' ? 'card_base_girl' : 'card_base_boy') ??
+      this.getReadyImg('card_base_boy');
+    const cardBottom = this.getReadyImg(`card_bottom_${bottomId}`);
+    const cardTop = this.getReadyImg(`card_top_${topId}`);
+    const cardHair = modularOverrides?.cardHair ?? this.getReadyImg(`card_hair_${profile.hairId}`);
+    const cardMisc =
       miscId === 'none'
         ? undefined
-        : modularOverrides?.cardHeadgear ?? this.getReadyImg(`card_hat_${miscId}`);
+        : modularOverrides?.cardHeadgear ??
+          this.getReadyImg(`card_misc_${miscId}`) ??
+          this.getReadyImg(`card_hat_${miscId}`);
 
     let bakedCardCanvas: HTMLCanvasElement;
     if (cardBase) {
@@ -658,14 +680,21 @@ export class SpriteBaker {
       const cardCtx = bakedCardCanvas.getContext('2d');
       if (cardCtx) {
         cardCtx.imageSmoothingEnabled = false;
+        if (cardBottom) {
+          cardCtx.drawImage(recolorGrayscaleOverlay(cardBottom, profile.ramps.pants), 0, 0);
+        }
+        if (cardTop) {
+          cardCtx.drawImage(recolorGrayscaleOverlay(cardTop, profile.ramps.jacket), 0, 0);
+        }
         if (cardHair) {
           cardCtx.drawImage(recolorGrayscaleOverlay(cardHair, profile.ramps.hair), 0, 0);
         }
-        if (cardHat) {
+        if (cardMisc) {
+          const miscRamp = miscId === 'backpack' ? profile.ramps.backpack : profile.ramps.headgear;
           cardCtx.drawImage(
             FIXED_COLOR_HEADGEAR.has(miscId)
-              ? cardHat
-              : recolorGrayscaleOverlay(cardHat, profile.ramps.headgear),
+              ? cardMisc
+              : recolorGrayscaleOverlay(cardMisc, miscRamp),
             0,
             0
           );
