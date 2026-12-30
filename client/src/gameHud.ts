@@ -863,6 +863,10 @@ export class GameHud {
   }
 
   public commitSave(): void {
+    this.store.state.bag.capsules.master_ball = 0;
+    if ('master_ball' in this.store.state.bag.items) {
+      this.store.state.bag.items.master_ball = 0;
+    }
     this.saveSync.commit(this.store.state);
   }
 

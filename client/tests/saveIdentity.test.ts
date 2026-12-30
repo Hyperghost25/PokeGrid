@@ -19,7 +19,7 @@ import { createMon } from '../src/core/monster.ts';
 import { createMemoryStorage } from '../src/storage/browserStorage.ts';
 import { createDefaultProfile } from '../src/trainerProfile.ts';
 import { GameStore } from '../src/core/gameStore.ts';
-import type { GameState } from '../src/core/gameState.ts';
+import { createInitialGameState, type GameState } from '../src/core/gameState.ts';
 import {
   AUTH_STORAGE_KEY,
   detectInAppBrowser,
@@ -27,7 +27,7 @@ import {
   saveAuth,
   clearAuth,
 } from '../src/net/mpClient.ts';
-import { SaveSyncController, SAVE_STORAGE_KEY } from '../src/net/saveSync.ts';
+import { SaveSyncController, SAVE_STORAGE_KEY, loadLocalSave } from '../src/net/saveSync.ts';
 import { db, seeded } from './helpers.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -719,4 +719,30 @@ test('Step 2 client wiring: gameHud uses commitSave and main defers hydrate thro
   assert.equal(mainSrc.includes('gameHud.store.hydrate('), false, 'main.ts must not call store.hydrate directly');
   assert.ok(mainSrc.includes('applyServerState('));
   assert.ok(mainSrc.includes('detectInAppBrowser('));
+});
+
+test('loadLocalSave and SaveSyncController.commit strip legacy master_ball so saves are not repeatedly rejected', () => {
+  const storage = createMemoryStorage();
+  const legacy = createInitialGameState(createDefaultProfile({ name: 'ALICE' }), db, seeded(11));
+  legacy.bag.capsules.master_ball = 1;
+  storage.setItem(
+    SAVE_STORAGE_KEY,
+    JSON.stringify({ version: 2, baseVersion: 1, state: legacy, dirty: true })
+  );
+
+  const loaded = loadLocalSave(storage);
+  assert.ok(loaded);
+  assert.equal(loaded.state.bag.capsules.master_ball, 0);
+
+  const sent: GameState[] = [];
+  const sync = new SaveSyncController({
+    storage,
+    sendSync: (_v, state) => sent.push(state),
+    onHydrate: () => {},
+  });
+  const dirtyState = createInitialGameState(createDefaultProfile({ name: 'ALICE' }), db, seeded(12));
+  dirtyState.bag.capsules.master_ball = 2;
+  sync.commit(dirtyState);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].bag.capsules.master_ball, 0);
 });

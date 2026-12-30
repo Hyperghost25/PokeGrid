@@ -25,6 +25,16 @@ function isNonNegInt(v: unknown): v is number {
   return typeof v === 'number' && Number.isInteger(v) && v >= 0;
 }
 
+export function stripDisallowedItems(state: GameState): GameState {
+  if (state.bag?.capsules) {
+    state.bag.capsules.master_ball = 0;
+  }
+  if (state.bag?.items && 'master_ball' in state.bag.items) {
+    state.bag.items.master_ball = 0;
+  }
+  return state;
+}
+
 export function loadLocalSave(storage: StorageAdapter): LocalSaveRecord | null {
   const raw = storage.getItem(SAVE_STORAGE_KEY);
   if (!raw) return null;
@@ -38,6 +48,7 @@ export function loadLocalSave(storage: StorageAdapter): LocalSaveRecord | null {
 
   const validated = parseGameState(JSON.stringify({ version: GAME_SAVE_VERSION, state: parsed.state }));
   if (!validated) return null;
+  stripDisallowedItems(validated);
 
   // Step 2 envelope: { version, baseVersion?, state, dirty }
   if (typeof parsed.dirty === 'boolean' && isNonNegInt(parsed.version)) {
@@ -144,6 +155,7 @@ export class SaveSyncController {
 
   /** Write {version, baseVersion, state, dirty:true} to localStorage FIRST, then send sync_state. */
   public commit(state: GameState): void {
+    stripDisallowedItems(state);
     if (!this.dirty) {
       this.baseVersion = this.version;
       this.version = this.baseVersion + 1;
@@ -193,6 +205,7 @@ export class SaveSyncController {
     this.dirty = false;
     this.inFlightRevision = null;
     if (serverState) {
+      stripDisallowedItems(serverState);
       this.localState = serverState;
       this.persist();
       this.deliverServerState(serverState, serverVersion);
@@ -234,6 +247,7 @@ export class SaveSyncController {
 
   /** Directly queue or apply an authoritative server snapshot without marking dirty. */
   public applyServerState(state: GameState, version: number, message?: string): void {
+    stripDisallowedItems(state);
     this.dirty = false;
     this.version = version;
     this.baseVersion = version;
