@@ -3,6 +3,7 @@
 __pycache__/
 *.py[cod]
 client/node_modules/
+/node_modules/
 client/dist/
 client/.cert/
 /package-lock.json

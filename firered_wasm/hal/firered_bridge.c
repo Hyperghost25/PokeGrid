@@ -39,6 +39,10 @@ extern u16 GetBagItemQuantity(u16 *ptr);
 extern s8 DexScreen_GetSetPokedexFlag(u16 nationalDexNo, u8 caseId, bool8 indexIsSpecies);
 extern u16 gSpecialVar_ItemId;
 
+u32 gHostXpMultiplier = 1;
+u32 gHostLevelCap = 100;
+u8 gHostCustomEnemy = 0;
+
 static u32 sFramebuffer[240 * 160];
 static u32 sFrameCounter = 0;
 static bool8 sInitialized = FALSE;
@@ -149,6 +153,7 @@ void fr_init(u32 seed)
     InitMapMusic();
     sHostMenuMode = HOST_INPUT_BUSY;
     sFrameCounter = 0;
+    gHostCustomEnemy = 0;
     sInitialized = TRUE;
 }
 
@@ -311,6 +316,7 @@ void fr_start_wild_battle(u32 terrainId)
 {
     if (!sInitialized) fr_init(12345);
     sHostPvpActive = 0;
+    gHostCustomEnemy = 0;
     sHostPvpEnemyWaiting = 0;
     sHostPvpEnemyAction = -1;
     sHostPvpEnemySwitch = -1;
@@ -343,6 +349,7 @@ void fr_start_pvp_battle(u32 seed, u32 terrainId)
     if (!sInitialized) fr_init(seed ? seed : 12345);
     SeedRng((u16)(seed & 0xFFFFu));
     sHostPvpActive = 1;
+    gHostCustomEnemy = 0;
     sHostPvpEnemyWaiting = 0;
     sHostPvpEnemyAction = -1;
     sHostPvpEnemySwitch = -1;
@@ -546,6 +553,26 @@ void fr_set_badges(u32 mask)
         if (mask & (1u << i)) FlagSet(FLAG_BADGE01_GET + i);
         else FlagClear(FLAG_BADGE01_GET + i);
     }
+}
+
+__attribute__((export_name("fr_set_xp_multiplier")))
+void fr_set_xp_multiplier(u32 mult)
+{
+    gHostXpMultiplier = mult > 0 ? mult : 1;
+}
+
+__attribute__((export_name("fr_set_level_cap")))
+void fr_set_level_cap(u32 cap)
+{
+    if (cap < 1) cap = 1;
+    if (cap > 100) cap = 100;
+    gHostLevelCap = cap;
+}
+
+__attribute__((export_name("fr_set_custom_enemy")))
+void fr_set_custom_enemy(u32 flag)
+{
+    gHostCustomEnemy = flag ? 1 : 0;
 }
 
 __attribute__((export_name("fr_get_pokedex_caught")))

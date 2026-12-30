@@ -32,6 +32,7 @@ import { createMon } from './monster.ts';
 import { tickOverworldPoisonStep } from './overworld.ts';
 import type { Rng } from './rng.ts';
 import { applyItemToMon, type ItemEffectResult } from './progression.ts';
+import { EVENT_CONFIG } from './eventConfig.ts';
 
 /**
  * Single source of truth for all mutable gameplay state.
@@ -109,6 +110,31 @@ export class GameStore {
     healTeam(this.state.party, resetPp);
   }
 
+  /** Free full heal at centres: restores HP/status/PP, refills potions/Poke Balls, and adds Great Balls after badge 2. */
+  public healAtCentre(
+    targetPotions = EVENT_CONFIG.startPotions,
+    targetPokeBalls = EVENT_CONFIG.startBalls,
+    targetGreatBalls = EVENT_CONFIG.greatBallRefill ?? 5,
+    greatBallBadgeCount = EVENT_CONFIG.greatBallBadgeCount ?? 2
+  ): void {
+    healTeam(this.state.party, true);
+    const currentPotions = this.state.bag.items.potion ?? 0;
+    if (currentPotions < targetPotions) {
+      this.state.bag.items.potion = targetPotions;
+    }
+    const currentPokeBalls = this.state.bag.capsules.poke_ball ?? 0;
+    if (currentPokeBalls < targetPokeBalls) {
+      this.state.bag.capsules.poke_ball = targetPokeBalls;
+    }
+    const earnedBadges = this.state.badges.filter((b) => b.earned).length;
+    if (earnedBadges >= greatBallBadgeCount) {
+      const currentGreatBalls = this.state.bag.capsules.great_ball ?? 0;
+      if (currentGreatBalls < targetGreatBalls) {
+        this.state.bag.capsules.great_ball = targetGreatBalls;
+      }
+    }
+  }
+
   public restock(): void {
     this.state.bag.capsules.poke_ball += 2;
     this.state.bag.items.potion += 1;
@@ -118,8 +144,8 @@ export class GameStore {
     this.state.trainerProfile = structuredClone(profile);
   }
 
-  /** Replaces the lead starter if it does not match the profile species. */
-  public syncStarter(targetStarter: StarterSlug): MonInstance | null {
+  /** Replaces the lead starter if it does not match the profile species; keeps single creature on new games. */
+  public syncStarter(targetStarter: StarterSlug, starterLevel = EVENT_CONFIG.starterLevel): MonInstance | null {
     if (this.state.party[0]?.species === targetStarter) return null;
     const existingIdx = this.state.party.findIndex((m) => m.species === targetStarter);
     if (existingIdx > 0) {
@@ -128,8 +154,12 @@ export class GameStore {
       this.state.party[0] = picked;
       return picked;
     }
-    const fresh = createMon(this.db, targetStarter, 5, undefined, this.rng);
+    const fresh = createMon(this.db, targetStarter, starterLevel, undefined, this.rng);
+    fresh.status = 'ok';
     this.state.party[0] = fresh;
+    if (this.state.party.length === 1 && this.state.creaturesCaught <= 1 && this.state.stepsWalked === 0) {
+      this.state.pokedexCaught = [fresh.species];
+    }
     return fresh;
   }
 
@@ -163,6 +193,15 @@ export class GameStore {
     if (this.state.party.length >= 6 || !this.state.pcBox?.[boxIdx]) return false;
     const [mon] = this.state.pcBox.splice(boxIdx, 1);
     this.state.party.push(mon);
+    return true;
+  }
+
+  public swapPartyWithBox(partyIdx: number, boxIdx: number): boolean {
+    const partyMon = this.state.party[partyIdx];
+    const boxMon = this.state.pcBox?.[boxIdx];
+    if (!partyMon || !boxMon) return false;
+    this.state.party[partyIdx] = boxMon;
+    this.state.pcBox![boxIdx] = partyMon;
     return true;
   }
 

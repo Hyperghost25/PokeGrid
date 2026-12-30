@@ -65,17 +65,37 @@ function adminWorldPlugin(): Plugin {
   };
 }
 
+const serverTarget = `http://127.0.0.1:${process.env.PORT || process.env.GAME_PORT || 5177}`;
+
 export default defineConfig(({ mode }) => ({
   plugins: [adminWorldPlugin()],
   server: {
     port: 5173,
     host: '0.0.0.0',
     https: mode === 'http' ? undefined : httpsConfig,
+    proxy: {
+      '/ws': {
+        target: serverTarget,
+        ws: true,
+      },
+      '/api': {
+        target: serverTarget,
+      },
+    },
   },
   preview: {
     port: mode === 'http' ? 4174 : 4173,
     host: '0.0.0.0',
     https: mode === 'http' ? undefined : httpsConfig,
+    proxy: {
+      '/ws': {
+        target: serverTarget,
+        ws: true,
+      },
+      '/api': {
+        target: serverTarget,
+      },
+    },
   },
   build: {
     outDir: 'dist',

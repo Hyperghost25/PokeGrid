@@ -45,7 +45,7 @@ test('game state serialization round-trips and rejects invalid save data', () =>
   assert.equal(parseGameState('<<<'), null);
   assert.equal(parseGameState(JSON.stringify({ version: 99, state })), null);
   assert.equal(parseGameState(JSON.stringify({ version: 1, state: { ...state, party: [] } })), null);
-  assert.equal(parseGameState(JSON.stringify({ version: 1, state: { ...state, party: [...state.party, ...state.party, ...state.party, ...state.party] } })), null);
+  assert.equal(parseGameState(JSON.stringify({ version: 1, state: { ...state, party: Array.from({ length: 7 }, () => state.party[0]) } })), null);
   assert.equal(parseGameState(JSON.stringify({ version: 1, state: { ...state, stepsWalked: -1 } })), null);
   assert.equal(parseGameState(JSON.stringify({ version: 1, state: { ...state, bag: { ...state.bag, capsules: { ...state.bag.capsules, poke_ball: -5 } } } })), null);
   assert.equal(parseGameState(JSON.stringify({ version: 1, state: { ...state, battle: { enemy: state.party[0], mode: 'invalid', message: '', turn: 1 } } })), null);

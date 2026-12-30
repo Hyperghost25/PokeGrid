@@ -23,7 +23,8 @@ test('pocket registry returns ordered entries with counts, names, and icon fallb
 
   const balls = getPocketEntries(db, bag, 'balls');
   assert.deepEqual(balls.map((e) => e.slug), ['poke_ball', 'great_ball', 'ultra_ball', 'master_ball']);
-  assert.equal(balls[3].count, 1);
+  assert.equal(balls[0].count, 15);
+  assert.equal(balls[3].count, 0);
 
   const keys = getPocketEntries(db, bag, 'key');
   assert.deepEqual(keys.map((e) => e.slug), ['town_map', 'bicycle', 'fame_checker']);

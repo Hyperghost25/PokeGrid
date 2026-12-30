@@ -31,10 +31,38 @@ OBJ_DIR = WASM_DIR / "obj"
 OUT_WASM = ROOT / "client" / "public" / "wasm" / "firered.wasm"
 OUT_FONT = ROOT / "client" / "public" / "assets" / "fonts" / "firered.ttf"
 
-RUST_LLD = Path(
-    "/home/hyperghost/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
-)
-CLANG_RES_INC = Path("/usr/lib/clang/22/include")
+def find_wasm_linker() -> tuple[Path, list[str]]:
+    wasm_ld = shutil.which("wasm-ld")
+    if wasm_ld:
+        return Path(wasm_ld), []
+    rust_lld = shutil.which("rust-lld")
+    if rust_lld:
+        return Path(rust_lld), ["-flavor", "wasm"]
+    rustc = shutil.which("rustc")
+    if rustc:
+        sysroot = subprocess.check_output([rustc, "--print", "sysroot"], text=True).strip()
+        vv = subprocess.check_output([rustc, "-vV"], text=True)
+        host_match = re.search(r"^host:\s*(\S+)", vv, re.M)
+        if host_match:
+            candidate = Path(sysroot) / "lib" / "rustlib" / host_match.group(1) / "bin" / "rust-lld"
+            if candidate.exists():
+                return candidate, ["-flavor", "wasm"]
+    raise RuntimeError("Could not find wasm-ld or rust-lld on PATH (or via rustc --print sysroot).")
+
+
+def find_clang_res_inc() -> Path:
+    clang = shutil.which("clang")
+    if not clang:
+        raise RuntimeError("Could not find clang on PATH.")
+    res_dir = subprocess.check_output([clang, "-print-resource-dir"], text=True).strip()
+    inc_dir = Path(res_dir) / "include"
+    if not inc_dir.is_dir():
+        raise RuntimeError(f"Clang resource include directory does not exist: {inc_dir}")
+    return inc_dir
+
+
+WASM_LINKER, WASM_LINKER_PREFIX_ARGS = find_wasm_linker()
+CLANG_RES_INC = find_clang_res_inc()
 
 ENGINE_C_SRCS = [
     "random.c",
@@ -768,13 +796,56 @@ def compile_c_file(src_path: Path, is_decomp_c: bool) -> Path:
                 'u32 GetBoxMonData2(struct BoxPokemon *boxMon, s32 field) { return GetBoxMonData3(boxMon, field, ((void *)0)); }',
             )
             c_bytes = c_txt.encode("utf-8")
+        elif src_path.name == "battle_main.c":
+            c_txt = c_bytes.decode("utf-8")
+            c_txt = "extern unsigned char gHostCustomEnemy;\n" + c_txt
+            c_txt, n_custom = re.subn(
+                r"CreateNPCTrainerParty\(&gEnemyParty\[0\],\s*gTrainerBattleOpponent_A\);",
+                "if (!gHostCustomEnemy) CreateNPCTrainerParty(&gEnemyParty[0], gTrainerBattleOpponent_A);",
+                c_txt,
+            )
+            assert n_custom == 1, f"Expected 1 CreateNPCTrainerParty patch match in battle_main.c, got {n_custom}"
+            c_bytes = c_txt.encode("utf-8")
+        elif src_path.name == "battle_ai_script_commands.c":
+            c_txt = c_bytes.decode("utf-8")
+            c_txt = "extern unsigned char gHostCustomEnemy;\n" + c_txt
+            c_txt, n_items = re.subn(
+                r"if\s*\(\s*gTrainers\[gTrainerBattleOpponent_A\]\.items\[i\]\s*!=\s*0\s*\)",
+                "if (!gHostCustomEnemy && gTrainers[gTrainerBattleOpponent_A].items[i] != 0)",
+                c_txt,
+            )
+            assert n_items == 1, f"Expected 1 trainer items patch match in battle_ai_script_commands.c, got {n_items}"
+            c_bytes = c_txt.encode("utf-8")
         elif src_path.name == "battle_script_commands.c":
             c_txt = c_bytes.decode("utf-8")
+            c_txt = "extern unsigned int gHostXpMultiplier;\nextern unsigned int gHostLevelCap;\n" + c_txt
             # Avoid negative array index UB on ITEM_MASTER_BALL in Cmd_handleballthrow
-            c_txt = c_txt.replace(
-                "ballMultiplier = sBallCatchBonuses[gLastUsedItem - 2];",
+            c_txt, n_ball = re.subn(
+                r"ballMultiplier\s*=\s*sBallCatchBonuses\[gLastUsedItem\s*-\s*2\];",
                 "ballMultiplier = (gLastUsedItem == 1) ? 255 : sBallCatchBonuses[gLastUsedItem - 2];",
+                c_txt,
             )
+            assert n_ball == 1, f"Expected 1 sBallCatchBonuses patch match in battle_script_commands.c, got {n_ball}"
+            # Spec 06: Apply host XP multiplier after base calculatedExp computation
+            c_txt, n_exp = re.subn(
+                r"(calculatedExp\s*=\s*gSpeciesInfo\[gBattleMons\[gBattlerFainted\]\.species\]\.expYield\s*\*\s*gBattleMons\[gBattlerFainted\]\.level\s*/\s*7;)",
+                r"\1 calculatedExp = (u16)(((u32)calculatedExp * gHostXpMultiplier) > 65535u ? 65535u : ((u32)calculatedExp * gHostXpMultiplier));",
+                c_txt,
+            )
+            assert n_exp == 1, f"Expected 1 calculatedExp patch match in battle_script_commands.c, got {n_exp}"
+            # Spec 06: Enforce host level cap in Cmd_getexp (both case 2 check and case 3 guard)
+            c_txt, n_cap2 = re.subn(
+                r"(GetMonData2?\(&gPlayerParty\[gBattleStruct->expGetterMonId\],\s*56\))\s*==\s*100",
+                r"\1 >= gHostLevelCap",
+                c_txt,
+            )
+            assert n_cap2 == 1, f"Expected 1 Cmd_getexp == 100 level cap match, got {n_cap2}"
+            c_txt, n_cap3 = re.subn(
+                r"(GetMonData2?\(&gPlayerParty\[gBattleStruct->expGetterMonId\],\s*56\))\s*!=\s*100",
+                r"\1 < gHostLevelCap",
+                c_txt,
+            )
+            assert n_cap3 == 1, f"Expected 1 Cmd_getexp != 100 level cap match, got {n_cap3}"
             c_bytes = c_txt.encode("utf-8")
         elif src_path.name in ("m4a.c", "m4a_tables.c"):
             c_txt = c_bytes.decode("utf-8")
@@ -1245,7 +1316,7 @@ const u8 Text_MonSentToBoxBillsBoxFull[] = _("BOX “{STR_VAR_3}” on\\nBILL'S 
 
     OUT_WASM.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
-        str(RUST_LLD), "-flavor", "wasm", "--no-entry", "--error-limit=0",
+        str(WASM_LINKER), *WASM_LINKER_PREFIX_ARGS, "--no-entry", "--error-limit=0",
         "--export=fr_init",
         "--export=fr_reset_party_and_bag",
         "--export=fr_set_player_mon",
@@ -1283,6 +1354,9 @@ const u8 Text_MonSentToBoxBillsBoxFull[] = _("BOX “{STR_VAR_3}” on\\nBILL'S 
         "--export=fr_set_money",
         "--export=fr_get_player_party_count",
         "--export=fr_set_badges",
+        "--export=fr_set_xp_multiplier",
+        "--export=fr_set_level_cap",
+        "--export=fr_set_custom_enemy",
         "--export=fr_get_pokedex_caught",
         "--export=fr_set_pokedex_caught",
         "--export=fr_is_forced_switch",

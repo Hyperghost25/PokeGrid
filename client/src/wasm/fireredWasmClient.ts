@@ -8,6 +8,7 @@
  */
 import type { GameState } from '../core/gameState.ts';
 import { createMon, toMoveSlot } from '../core/monster.ts';
+import { clampMonToLevelCap } from '../core/progression.ts';
 import type { FireRedDatabase, MonInstance, SpeciesRecord, StatusCondition } from '../data/fireredTypes.ts';
 
 export const GBA_LCD_WIDTH = 240;
@@ -238,6 +239,9 @@ export interface FireRedWasmExports {
   fr_set_money: (val: number) => void;
   fr_get_player_party_count: () => number;
   fr_set_badges: (mask: number) => void;
+  fr_set_xp_multiplier: (mult: number) => void;
+  fr_set_level_cap: (cap: number) => void;
+  fr_set_custom_enemy: (flag: number) => void;
   fr_get_pokedex_caught: (speciesId: number) => number;
   fr_set_pokedex_caught: (speciesId: number) => void;
   fr_is_forced_switch: () => number;
@@ -410,6 +414,8 @@ export class FireRedWasmEngine {
   public readonly exports: FireRedWasmExports;
   private fbPtr = 0;
   private audioBufferPtr = 0;
+  private configuredLevelCap: number | null = null;
+  private preBattleBoxKeys = new Map<string, string>();
 
   private constructor(exports: FireRedWasmExports) {
     this.exports = exports;
@@ -434,17 +440,41 @@ export class FireRedWasmEngine {
   public reset(seed?: number): void {
     this.exports.fr_init(seed ?? (Math.floor(Math.random() * 0x7fffffff) || 42));
     this.fbPtr = this.exports.fr_get_framebuffer_ptr();
+    this.preBattleBoxKeys.clear();
+  }
+
+  private snapshotBoxSlots(): void {
+    this.preBattleBoxKeys.clear();
+    for (let box = 0; box < 14; box++) {
+      for (let bslot = 0; bslot < 30; bslot++) {
+        const spId = this.exports.fr_get_box_mon_stat(box, bslot, MON_DATA.SPECIES);
+        if (!spId || spId === 412) continue;
+        const pers = this.exports.fr_get_box_mon_stat(box, bslot, MON_DATA.PERSONALITY) >>> 0;
+        const exp = this.exports.fr_get_box_mon_stat(box, bslot, MON_DATA.EXP);
+        this.preBattleBoxKeys.set(`${box}:${bslot}`, `${spId}:${pers}:${exp}`);
+      }
+    }
+  }
+
+  public setXpMultiplier(mult: number): void {
+    this.exports.fr_set_xp_multiplier(Math.max(1, Math.floor(mult)));
+  }
+
+  public setLevelCap(cap: number): void {
+    const clamped = Math.max(1, Math.min(100, Math.floor(cap)));
+    this.configuredLevelCap = clamped;
+    this.exports.fr_set_level_cap(clamped);
+  }
+
+  public setCustomEnemy(enabled: boolean): void {
+    this.exports.fr_set_custom_enemy(enabled ? 1 : 0);
   }
 
   public syncStateToWasm(state: GameState, db: FireRedDatabase): void {
     this.exports.fr_reset_party_and_bag();
-    this.exports.fr_set_money(Math.max(0, Math.floor(state.money ?? 0)));
-
-    let badgeMask = 0;
-    state.badges.forEach((b, idx) => {
-      if (b.earned && idx < 8) badgeMask |= 1 << idx;
-    });
-    this.exports.fr_set_badges(badgeMask);
+    this.exports.fr_set_money(0);
+    // Spec 06: never grant FireRed badge stat boosts (skews gym balance).
+    this.exports.fr_set_badges(0);
 
     for (const caughtSlug of state.pokedexCaught ?? []) {
       const spId = db.species[caughtSlug]?.id;
@@ -502,6 +532,8 @@ export class FireRedWasmEngine {
       const id = resolveItemId(db, slug);
       if (id > 0 && qty > 0) this.exports.fr_set_bag_item(id, qty);
     }
+
+    this.snapshotBoxSlots();
   }
 
   public setEnemyMon(
@@ -675,7 +707,12 @@ export class FireRedWasmEngine {
     };
   }
 
-  public syncWasmToState(state: GameState, db: FireRedDatabase, outcome: BattleOutcome): void {
+  public syncWasmToState(
+    state: GameState,
+    db: FireRedDatabase,
+    outcome: BattleOutcome,
+    opts?: { levelCap?: number }
+  ): void {
     const byId = buildSpeciesIdMap(db);
     const wasmCount = Math.min(6, this.exports.fr_get_player_party_count());
 
@@ -798,6 +835,8 @@ export class FireRedWasmEngine {
       }
     }
 
+    const effectiveCap = opts?.levelCap ?? this.configuredLevelCap;
+
     // If caught when party was full (6 mons), FireRed stores the new mon in Box 0..13
     if (outcome === BattleOutcome.CAUGHT && wasmCount >= 6) {
       for (let box = 0; box < 14; box++) {
@@ -807,9 +846,12 @@ export class FireRedWasmEngine {
           const bSp = byId.get(bSpeciesId);
           if (!bSp) continue;
           const bPers = this.exports.fr_get_box_mon_stat(box, bslot, MON_DATA.PERSONALITY) >>> 0;
+          const bExp = this.exports.fr_get_box_mon_stat(box, bslot, MON_DATA.EXP);
+          const slotKey = `${box}:${bslot}`;
+          const slotSig = `${bSpeciesId}:${bPers}:${bExp}`;
+          if (this.preBattleBoxKeys.get(slotKey) === slotSig) continue;
           const bOtId = this.exports.fr_get_box_mon_stat(box, bslot, MON_DATA.OT_ID) >>> 0;
           const bShiny = (((bOtId >>> 16) ^ (bOtId & 0xffff) ^ (bPers >>> 16) ^ (bPers & 0xffff)) >>> 0) < 8;
-          const bExp = this.exports.fr_get_box_mon_stat(box, bslot, MON_DATA.EXP);
           const bIvs: [number, number, number, number, number, number] = [
             this.exports.fr_get_box_mon_stat(box, bslot, MON_DATA.HP_IV),
             this.exports.fr_get_box_mon_stat(box, bslot, MON_DATA.ATK_IV),
@@ -836,8 +878,12 @@ export class FireRedWasmEngine {
             moves: bMoves,
           });
           boxed.exp = bExp;
+          if (effectiveCap !== null) {
+            clampMonToLevelCap(db, boxed, effectiveCap);
+          }
           state.pcBox = state.pcBox ?? [];
           state.pcBox.push(boxed);
+          this.preBattleBoxKeys.set(slotKey, slotSig);
           state.creaturesCaught += 1;
           state.pokedexCaught = state.pokedexCaught ?? [];
           if (!state.pokedexCaught.includes(bSp.slug)) {
@@ -855,6 +901,11 @@ export class FireRedWasmEngine {
       const id = resolveItemId(db, slug);
       if (id > 0) state.bag.items[slug] = this.exports.fr_get_bag_qty(id);
     }
-    state.money = this.exports.fr_get_money();
+
+    if (effectiveCap !== null) {
+      for (const mon of state.party) {
+        clampMonToLevelCap(db, mon, effectiveCap);
+      }
+    }
   }
 }

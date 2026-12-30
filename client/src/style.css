@@ -67,6 +67,29 @@ canvas {
   gap: 5px;
 }
 
+.mp-status-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  border: 1px solid rgba(15, 23, 42, 0.35);
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.25);
+}
+
+.mp-status-badge.offline {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.mp-status-badge.online {
+  background: #dcfce7;
+  color: #166534;
+}
+
 .controls-row {
   display: flex;
   flex-wrap: wrap;
@@ -218,6 +241,70 @@ canvas {
 
 .encounter-banner.visible {
   display: block;
+}
+
+.encounter-banner.alert {
+  background: #f59e0b;
+  color: #1f2937;
+  animation: pg-encounter-pulse 0.7s ease-in-out infinite alternate;
+}
+
+@keyframes pg-encounter-pulse {
+  from {
+    transform: translateX(-50%) scale(1);
+    box-shadow: 0 4px 12px rgba(245, 158, 11, 0.45);
+  }
+  to {
+    transform: translateX(-50%) scale(1.08);
+    box-shadow: 0 6px 20px rgba(245, 158, 11, 0.85);
+  }
+}
+
+.pg-encounter-flash {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 55;
+  background: rgba(254, 240, 138, 0.7);
+  animation: pg-flash-fade 0.45s ease-out forwards;
+}
+
+@keyframes pg-flash-fade {
+  0% { opacity: 0.9; }
+  30% { opacity: 0.25; }
+  55% { opacity: 0.75; }
+  100% { opacity: 0; }
+}
+
+.pg-zero-balls-banner {
+  position: fixed;
+  top: max(54px, calc(env(safe-area-inset-top) + 44px));
+  left: 50%;
+  transform: translateX(-50%);
+  display: none;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: #b91c1c;
+  border: 2px solid #231f20;
+  color: #fef2f2;
+  font-size: 12px;
+  font-weight: 900;
+  z-index: 18;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+  pointer-events: none;
+}
+
+.pg-zero-balls-banner.visible {
+  display: inline-flex;
+}
+
+.pg-centre-arrow {
+  display: inline-block;
+  font-size: 15px;
+  line-height: 1;
+  transition: transform 0.15s linear;
 }
 
 /* ==================== FireRed HUD & v2 Mobile GUI ==================== */
@@ -3101,4 +3188,230 @@ canvas {
   text-align: center;
   font-weight: 800;
   padding: 14px;
+}
+
+/* Step 2: Join screen & in-app browser warning */
+.pg-inapp-warning {
+  position: fixed;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 120;
+  max-width: min(560px, calc(100vw - 16px));
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: #fef3c7;
+  color: #78350f;
+  border: 2px solid #d97706;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+  font-size: 12px;
+  font-weight: 800;
+  line-height: 1.3;
+}
+
+#pg-join-warn-slot .pg-inapp-warning {
+  position: static;
+  transform: none;
+  max-width: none;
+  margin-bottom: 10px;
+}
+
+.pg-inapp-close {
+  border: 0;
+  background: transparent;
+  color: #78350f;
+  font-size: 18px;
+  font-weight: 900;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 4px;
+}
+
+.pg-join-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 110;
+  background: #0f172a;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.pg-join-card {
+  width: min(380px, 100%);
+  background: #f8fafc;
+  color: #0f172a;
+  border: 3px solid #231f20;
+  border-radius: 12px;
+  padding: 20px;
+  box-shadow: 0 8px 0 #1e293b;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pg-join-card h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  text-align: center;
+}
+
+.pg-join-sub {
+  margin: 0 0 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #475569;
+  text-align: center;
+}
+
+.pg-join-label {
+  font-size: 10.5px;
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  color: #334155;
+  margin-top: 4px;
+}
+
+.pg-join-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border: 2px solid #334155;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #0f172a;
+  font: inherit;
+  font-size: 15px;
+  font-weight: 800;
+}
+
+.pg-join-code {
+  text-transform: uppercase;
+  letter-spacing: 0.2em;
+  text-align: center;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.pg-join-error {
+  min-height: 18px;
+  font-size: 12px;
+  font-weight: 800;
+  color: #b91c1c;
+  text-align: center;
+}
+
+.pg-join-submit {
+  margin-top: 4px;
+  padding: 11px 16px;
+  border: 3px solid #231f20;
+  border-radius: 8px;
+  background: #facc15;
+  color: #231f20;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  box-shadow: 0 4px 0 #b45309;
+  cursor: pointer;
+}
+
+.pg-join-submit:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.pg-gym-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+}
+
+.pg-gym-status {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: #334155;
+  text-align: center;
+}
+
+.pg-gym-badge-note {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #fef3c7;
+  border: 2px solid #b45309;
+  color: #78350f;
+  font-size: 12.5px;
+  font-weight: 800;
+  text-align: center;
+}
+
+.pg-gym-badge-note.earned {
+  background: #dcfce7;
+  border-color: #166534;
+  color: #14532d;
+}
+
+.pg-gym-qr-wrap {
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.pg-gym-qr-video {
+  width: 100%;
+  max-width: 260px;
+  aspect-ratio: 1 / 1;
+  object-fit: cover;
+  border-radius: 10px;
+  border: 3px solid #231f20;
+  background: #0f172a;
+}
+
+.pg-gym-actions-row {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+}
+
+.pg-gym-code-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pg-gym-hint-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 2px solid #334155;
+  background: #f8fafc;
+}
+
+.pg-gym-hint-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: #1e293b;
+}
+
+.pg-gym-hint-row span {
+  font-weight: 800;
+  color: #64748b;
+  flex-shrink: 0;
+}
+
+.pg-gym-hint-row strong {
+  text-align: right;
+  font-weight: 900;
 }

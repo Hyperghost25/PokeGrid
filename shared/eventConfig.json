@@ -1,0 +1,87 @@
+{
+  "badgesRequired": 4,
+  "qualificationCutoff": "2027-01-01T14:40:00+05:30",
+  "levelCaps": [12, 18, 24, 30, 35],
+  "xpMultiplier": 3,
+  "benchXpShare": 0.5,
+  "starterLevel": 8,
+  "startBalls": 15,
+  "greatBallRefill": 5,
+  "greatBallBadgeCount": 2,
+  "startPotions": 5,
+  "encounterCooldownSec": 45,
+  "encounterExpireSec": 30,
+  "encounterFailsafeSec": 180,
+  "gpsEncounterMinM": 15,
+  "gpsEncounterMaxM": 40,
+  "manualEncounterChanceDenom": 6,
+  "wildLevelMinOffset": 2,
+  "wildLevelMaxOffset": 4,
+  "wildLevelMin": 3,
+  "gymLossCooldownSec": 300,
+  "gymMinBattleSec": 45,
+  "gymTicketTtlSec": 1200,
+  "gpsMaxAccuracyM": 25,
+  "gpsMinMoveM": 4,
+  "speedLockKmh": 12,
+  "leagueLevel": 30,
+  "leagueTeamSize": 3,
+  "turnSec": 30,
+  "reconnectSec": 60,
+  "matchLimitSec": 480,
+  "joinRateLimitPerIp": 5,
+  "joinRateLimitPerCode": 5,
+  "joinRateLimitWindowMs": 60000,
+  "maxBoxSize": 60,
+  "maxNewCreaturesPerSave": 1,
+  "gyms": [
+    {
+      "gymId": "rock",
+      "name": "Rock Gym",
+      "buildingId": 12,
+      "badgeId": "stone",
+      "code": "K7QMPD",
+      "trainerSlug": "leader_brock"
+    },
+    {
+      "gymId": "water",
+      "name": "Water Gym",
+      "buildingId": 84,
+      "badgeId": "tide",
+      "code": "W4RNTB",
+      "trainerSlug": "leader_misty"
+    },
+    {
+      "gymId": "electric",
+      "name": "Electric Gym",
+      "buildingId": 247,
+      "badgeId": "spark",
+      "code": "E9VHPX",
+      "trainerSlug": "leader_lt_surge"
+    },
+    {
+      "gymId": "grass",
+      "name": "Grass Gym",
+      "buildingId": 641,
+      "badgeId": "leaf",
+      "code": "G3LMQC",
+      "trainerSlug": "leader_erika"
+    },
+    {
+      "gymId": "poison",
+      "name": "Poison Gym",
+      "buildingId": 472,
+      "badgeId": "gale",
+      "code": "P6KSDY",
+      "trainerSlug": "leader_koga"
+    },
+    {
+      "gymId": "psychic",
+      "name": "Psychic Gym",
+      "buildingId": 614,
+      "badgeId": "frost",
+      "code": "S8BXJW",
+      "trainerSlug": "leader_sabrina"
+    }
+  ]
+}

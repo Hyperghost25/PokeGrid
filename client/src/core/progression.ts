@@ -3,6 +3,12 @@ import { WILD_ENCOUNTER_ZONES } from '../data/fireredTypes.ts';
 import { createMon, toMoveSlot } from './monster.ts';
 import { randomInt, type Rng } from './rng.ts';
 import { getExpForLevel, getExpProgressPct, getLevelFromExp, recalculateStats } from './stats.ts';
+import { EVENT_CONFIG, getLevelCap } from './eventConfig.ts';
+
+export { getLevelCap };
+
+/** Spec 06: trade evolutions (EVO_TRADE) trigger automatically at this level. */
+export const TRADE_EVOLUTION_LEVEL = 28;
 
 export interface ExpSegment {
   fromPct: number;
@@ -11,12 +17,46 @@ export interface ExpSegment {
   learnedMoves: string[];
 }
 
+export interface PendingMoveLearn {
+  slot: number;
+  moveId: number;
+  moveName: string;
+  level: number;
+}
+
+export interface PreBattleMonSnapshot {
+  species: string;
+  level: number;
+  exp: number;
+  moveIds: number[];
+}
+
+export interface BenchExpAward {
+  slot: number;
+  name: string;
+  expGain: number;
+  leveledUp: boolean;
+}
+
+export interface EvolutionOutcome {
+  slot: number;
+  from: string;
+  to: string;
+}
+
+export interface PostBattleProgressionResult {
+  benchAwards: BenchExpAward[];
+  pendingMoves: PendingMoveLearn[];
+  evolutions: EvolutionOutcome[];
+}
+
 export interface ExpAwardResult {
   expGain: number;
   leveledUp: boolean;
   newMoves: string[];
   evolvedFrom: string | null;
   segments?: ExpSegment[];
+  pendingMoves?: PendingMoveLearn[];
 }
 
 /** Port of MonGainEVs (pokefirered/src/pokemon.c:5512-5595). */
@@ -53,6 +93,7 @@ export function checkEvolutionTarget(
   for (const [method, param, targetSlug] of sp.evolutions) {
     if (mode === 'level') {
       if (method === 'EVO_LEVEL' && typeof param === 'number' && mon.level >= param) return targetSlug;
+      if (method === 'EVO_TRADE' && mon.level >= TRADE_EVOLUTION_LEVEL) return targetSlug;
       if (method === 'EVO_FRIENDSHIP' && (mon.friendship ?? 70) >= 220) return targetSlug;
       if (method === 'EVO_LEVEL_ATK_GT_DEF' && typeof param === 'number' && mon.level >= param && mon.atk > mon.def) {
         return targetSlug;
@@ -82,16 +123,183 @@ export function evolveMonTo(db: FireRedDatabase, mon: MonInstance, targetSlug: s
   return previousName;
 }
 
+/** Clamp a creature down to `levelCap`, setting EXP to the cap table value and recomputing stats. */
+export function clampMonToLevelCap(db: FireRedDatabase, mon: MonInstance, levelCap: number): boolean {
+  const cap = Math.max(1, Math.min(100, Math.trunc(levelCap)));
+  const capExp = getExpForLevel(db, mon.species, cap);
+  if (mon.level <= cap && mon.exp <= capExp) return false;
+  mon.level = cap;
+  mon.exp = capExp;
+  recalculateStats(db, mon, true);
+  return true;
+}
+
+/** Collect any learnset moves unlocked in `(fromLevel, toLevel]` that `mon` does not currently know. */
+export function collectUnlearnedLevelMoves(
+  db: FireRedDatabase,
+  mon: MonInstance,
+  fromLevel: number,
+  toLevel: number,
+  slot: number
+): PendingMoveLearn[] {
+  if (toLevel <= fromLevel) return [];
+  const sp = db.species[mon.species];
+  if (!sp) return [];
+  const known = new Set(mon.moves.map((m) => m.moveId));
+  const pending: PendingMoveLearn[] = [];
+  const seen = new Set<number>();
+  for (const [reqLvl, moveId] of sp.learnset) {
+    if (reqLvl > fromLevel && reqLvl <= toLevel && !known.has(moveId) && !seen.has(moveId)) {
+      const mv = db.moves[String(moveId)];
+      if (mv) {
+        pending.push({ slot, moveId: mv.id, moveName: mv.name, level: reqLvl });
+        seen.add(moveId);
+      }
+    }
+  }
+  return pending;
+}
+
+/** Teach a pending move into an empty slot (when `< 4` moves) or replace `replaceSlotIdx`. */
+export function applyLearnedMove(
+  db: FireRedDatabase,
+  mon: MonInstance,
+  moveId: number,
+  replaceSlotIdx?: number
+): { learned: boolean; moveName?: string; replacedName?: string } {
+  const mv = db.moves[String(moveId)];
+  if (!mv || mon.moves.some((m) => m.moveId === mv.id)) return { learned: false };
+  const newSlot = toMoveSlot(db, mv);
+  if (mon.moves.length < 4) {
+    mon.moves.push(newSlot);
+    return { learned: true, moveName: mv.name };
+  }
+  if (replaceSlotIdx === undefined || replaceSlotIdx < 0 || replaceSlotIdx >= mon.moves.length) {
+    return { learned: false };
+  }
+  const replacedName = mon.moves[replaceSlotIdx].name;
+  mon.moves[replaceSlotIdx] = newSlot;
+  return { learned: true, moveName: mv.name, replacedName };
+}
+
+/** Apply a pre-computed XP award to a single mon while respecting `levelCap`, learnset, and evolution. */
+export function applyExpGainToMon(
+  db: FireRedDatabase,
+  mon: MonInstance,
+  rawExpGain: number,
+  opts?: { levelCap?: number; slot?: number; deferMoves?: boolean; deferEvolution?: boolean }
+): ExpAwardResult {
+  const cap = Math.max(1, Math.min(100, Math.trunc(opts?.levelCap ?? 100)));
+  const capExp = getExpForLevel(db, mon.species, cap);
+  if (mon.level >= cap) {
+    clampMonToLevelCap(db, mon, cap);
+    return {
+      expGain: 0,
+      leveledUp: false,
+      newMoves: [],
+      evolvedFrom: null,
+      segments: [{ fromPct: getExpProgressPct(db, mon), toPct: getExpProgressPct(db, mon), leveledTo: null, learnedMoves: [] }],
+      pendingMoves: [],
+    };
+  }
+
+  const startPct = getExpProgressPct(db, mon);
+  const expGain = Math.max(0, Math.min(Math.floor(rawExpGain), Math.max(0, capExp - mon.exp)));
+  mon.exp = Math.min(capExp, mon.exp + expGain);
+
+  const oldLevel = mon.level;
+  const newLevel = Math.min(cap, getLevelFromExp(db, mon.species, mon.exp));
+  const newMoves: string[] = [];
+  const pendingMoves: PendingMoveLearn[] = [];
+  const segments: ExpSegment[] = [];
+  let evolvedFrom: string | null = null;
+
+  if (newLevel > oldLevel) {
+    const sp = db.species[mon.species];
+    let prevPct = startPct;
+    for (let lvl = oldLevel + 1; lvl <= newLevel; lvl++) {
+      mon.level = lvl;
+      recalculateStats(db, mon, true);
+      const learnedAtLvl: string[] = [];
+      if (sp) {
+        for (const [reqLvl, moveId] of sp.learnset) {
+          if (reqLvl === lvl) {
+            const mv = db.moves[String(moveId)];
+            if (mv && !mon.moves.some((m) => m.moveId === mv.id)) {
+              if (mon.moves.length >= 4 && opts?.deferMoves) {
+                if (!pendingMoves.some((p) => p.moveId === mv.id)) {
+                  pendingMoves.push({ slot: opts.slot ?? 0, moveId: mv.id, moveName: mv.name, level: lvl });
+                }
+              } else {
+                if (mon.moves.length >= 4) mon.moves.shift();
+                mon.moves.push(toMoveSlot(db, mv));
+                newMoves.push(mv.name);
+                learnedAtLvl.push(mv.name);
+              }
+            }
+          }
+        }
+      }
+      segments.push({
+        fromPct: prevPct,
+        toPct: 100,
+        leveledTo: lvl,
+        learnedMoves: learnedAtLvl,
+      });
+      prevPct = 0;
+    }
+
+    const endPct = getExpProgressPct(db, mon);
+    if (endPct > 0) {
+      segments.push({ fromPct: 0, toPct: endPct, leveledTo: null, learnedMoves: [] });
+    }
+
+    if (!opts?.deferEvolution) {
+      const targetSlug = checkEvolutionTarget(db, mon, 'level');
+      if (targetSlug) {
+        evolvedFrom = evolveMonTo(db, mon, targetSlug);
+      }
+    }
+  } else {
+    segments.push({
+      fromPct: startPct,
+      toPct: getExpProgressPct(db, mon),
+      leveledTo: null,
+      learnedMoves: [],
+    });
+  }
+
+  return {
+    expGain,
+    leveledUp: newLevel > oldLevel,
+    newMoves,
+    evolvedFrom,
+    segments,
+    pendingMoves,
+  };
+}
+
 /** Port of Cmd_getexp + per-level EXP bar segments + EVs + learnset + evolution. */
 export function awardVictoryExp(
   db: FireRedDatabase,
   mon: MonInstance,
   defeated: MonInstance,
   isTrainerBattle = false,
-  opts?: { participantsCount?: number; expShareCount?: number; isExpShareHolder?: boolean; isTraded?: boolean }
+  opts?: {
+    participantsCount?: number;
+    expShareCount?: number;
+    isExpShareHolder?: boolean;
+    isTraded?: boolean;
+    levelCap?: number;
+    xpMultiplier?: number;
+    slot?: number;
+    deferMoves?: boolean;
+    deferEvolution?: boolean;
+  }
 ): ExpAwardResult {
   const defSpec = db.species[defeated.species];
-  const baseExp = Math.floor(((defSpec?.expYield ?? 64) * defeated.level) / 7);
+  const mult = opts?.xpMultiplier ?? 1;
+  const baseExp = Math.floor(((defSpec?.expYield ?? 64) * defeated.level) / 7) * mult;
   const participants = Math.max(1, opts?.participantsCount ?? 1);
   const expShareCount = opts?.expShareCount ?? 0;
 
@@ -111,70 +319,105 @@ export function awardVictoryExp(
 
   awardEvs(db, mon, defeated);
 
-  const startPct = getExpProgressPct(db, mon);
-  const maxExp = getExpForLevel(db, mon.species, 100);
-  mon.exp = Math.min(maxExp, mon.exp + expGain);
+  return applyExpGainToMon(db, mon, expGain, {
+    levelCap: opts?.levelCap ?? 100,
+    slot: opts?.slot,
+    deferMoves: opts?.deferMoves,
+    deferEvolution: opts?.deferEvolution,
+  });
+}
 
-  const oldLevel = mon.level;
-  const newLevel = getLevelFromExp(db, mon.species, mon.exp);
-  const newMoves: string[] = [];
-  const segments: ExpSegment[] = [];
-  let evolvedFrom: string | null = null;
+/**
+ * Post-WASM / post-battle progression reconciliation (Spec 06):
+ * 1. Clamp every party mon to `levelCap`.
+ * 2. Award living non-participants `benchXpShare` of the best participant's gained XP.
+ * 3. Surface any unlearned level-up moves for a learn/skip prompt.
+ * 4. Trigger level evolutions and trade evolutions (Lv 28+); skip stone evolutions.
+ */
+export function reconcilePostBattleProgression(
+  db: FireRedDatabase,
+  party: MonInstance[],
+  preBattleSnapshots: readonly PreBattleMonSnapshot[],
+  outcome: number,
+  opts?: { levelCap?: number; benchXpShare?: number }
+): PostBattleProgressionResult {
+  const cap = Math.max(1, Math.min(100, Math.trunc(opts?.levelCap ?? EVENT_CONFIG.levelCaps[0] ?? 12)));
+  const benchShare = opts?.benchXpShare ?? EVENT_CONFIG.benchXpShare;
 
-  if (newLevel > oldLevel) {
-    const sp = db.species[mon.species];
-    let prevPct = startPct;
-    for (let lvl = oldLevel + 1; lvl <= newLevel; lvl++) {
-      mon.level = lvl;
-      recalculateStats(db, mon, true);
-      const learnedAtLvl: string[] = [];
-      if (sp) {
-        for (const [reqLvl, moveId] of sp.learnset) {
-          if (reqLvl === lvl) {
-            const mv = db.moves[String(moveId)];
-            if (mv && !mon.moves.some((m) => m.moveId === mv.id)) {
-              if (mon.moves.length >= 4) mon.moves.shift();
-              mon.moves.push(toMoveSlot(db, mv));
-              newMoves.push(mv.name);
-              learnedAtLvl.push(mv.name);
-            }
-          }
-        }
-      }
-      segments.push({
-        fromPct: prevPct,
-        toPct: 100,
-        leveledTo: lvl,
-        learnedMoves: learnedAtLvl,
-      });
-      prevPct = 0;
-    }
-
-    const endPct = getExpProgressPct(db, mon);
-    if (endPct > 0) {
-      segments.push({ fromPct: 0, toPct: endPct, leveledTo: null, learnedMoves: [] });
-    }
-
-    const targetSlug = checkEvolutionTarget(db, mon, 'level');
-    if (targetSlug) {
-      evolvedFrom = evolveMonTo(db, mon, targetSlug);
-    }
-  } else {
-    segments.push({
-      fromPct: startPct,
-      toPct: getExpProgressPct(db, mon),
-      leveledTo: null,
-      learnedMoves: [],
-    });
+  for (const mon of party) {
+    clampMonToLevelCap(db, mon, cap);
   }
 
-  return {
-    expGain,
-    leveledUp: newLevel > oldLevel,
-    newMoves,
-    evolvedFrom,
-    segments,
+  if (outcome !== 1 /* BattleOutcome.WON */) {
+    return { benchAwards: [], pendingMoves: [], evolutions: [] };
+  }
+
+  const slotCount = Math.min(party.length, preBattleSnapshots.length);
+  const participantGainBySlot: number[] = [];
+  let bestParticipantExp = 0;
+
+  for (let i = 0; i < slotCount; i++) {
+    const mon = party[i];
+    const snap = preBattleSnapshots[i];
+    const delta = Math.max(0, mon.exp - snap.exp);
+    participantGainBySlot[i] = delta;
+    if (delta > bestParticipantExp) bestParticipantExp = delta;
+  }
+
+  const benchAwards: BenchExpAward[] = [];
+  const pendingMoves: PendingMoveLearn[] = [];
+  const addPending = (entry: PendingMoveLearn) => {
+    if (!pendingMoves.some((p) => p.slot === entry.slot && p.moveId === entry.moveId)) {
+      pendingMoves.push(entry);
+    }
   };
+
+  if (bestParticipantExp > 0 && benchShare > 0) {
+    const benchExp = Math.floor(bestParticipantExp * benchShare);
+    if (benchExp > 0) {
+      for (let i = 0; i < slotCount; i++) {
+        if (participantGainBySlot[i] > 0) continue;
+        const mon = party[i];
+        if (!mon || mon.hp <= 0 || mon.status === 'fnt' || mon.level >= cap) continue;
+        const res = applyExpGainToMon(db, mon, benchExp, {
+          levelCap: cap,
+          slot: i,
+          deferMoves: true,
+          deferEvolution: true,
+        });
+        if (res.expGain > 0) {
+          benchAwards.push({ slot: i, name: mon.name, expGain: res.expGain, leveledUp: res.leveledUp });
+        }
+        for (const pm of res.pendingMoves ?? []) addPending(pm);
+      }
+    }
+  }
+
+  for (let i = 0; i < slotCount; i++) {
+    const mon = party[i];
+    const snap = preBattleSnapshots[i];
+    for (const pm of collectUnlearnedLevelMoves(db, mon, snap.level, mon.level, i)) {
+      addPending(pm);
+    }
+  }
+
+  const evolutions: EvolutionOutcome[] = [];
+  for (let i = 0; i < party.length; i++) {
+    const mon = party[i];
+    if (!mon || mon.hp <= 0 || mon.status === 'fnt') continue;
+    const targetSlug = checkEvolutionTarget(db, mon, 'level');
+    if (targetSlug) {
+      const fromName = evolveMonTo(db, mon, targetSlug);
+      if (fromName) {
+        evolutions.push({ slot: i, from: fromName, to: mon.name });
+        for (const pm of collectUnlearnedLevelMoves(db, mon, mon.level - 1, mon.level, i)) {
+          addPending(pm);
+        }
+      }
+    }
+  }
+
+  return { benchAwards, pendingMoves, evolutions };
 }
 
 export interface ItemEffectResult {

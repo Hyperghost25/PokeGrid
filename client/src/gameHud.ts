@@ -1,9 +1,15 @@
 import { BattleSoundEngine } from './audio/soundEngine';
+import jsQR from 'jsqr';
 import { FireRedBgm } from './audio/fireredWasmAudio';
 import { getUsableMoveIndices } from './core/battleAI';
 import type { BattleVisualEvent } from './core/battleEvents';
-import { isWildAllowedByRepel, WildEncounterRateTracker } from './core/overworld';
-import { parseGameState, serializeGameState } from './core/persistence';
+import { isWildAllowedByRepel } from './core/overworld';
+import {
+  EncounterTriggerController,
+  findZoneForTile,
+  rollZoneEncounter,
+  type EncounterOffer,
+} from './core/encounters';
 import { getExpForLevel, getExpProgressPct } from './core/stats';
 import { FireRedEngine, type MonInstance } from './engine/fireredEngine';
 import type { BakedCharacterOutput } from './spriteBaker';
@@ -13,13 +19,15 @@ import {
   type StarterSlug,
   type TrainerProfile,
 } from './trainerProfile';
-import type { BuildingSpec, Direction, NpcSpec } from './types';
-import { PvpLinkClient } from './pvp/pvpClient';
 import {
-  createPvpSession,
-  type PvpAction,
-  type PvpSessionState,
-} from './pvp/pvpSession';
+  SEM_ROAD_MAIN,
+  SEM_ROAD_PATH,
+  SEM_TALL_GRASS,
+  SEM_WATER,
+  type BuildingSpec,
+  type Direction,
+  type NpcSpec,
+} from './types';
 import { AnimationQueue, type Scheduler } from './presentation/animationQueue';
 import { BattleStageRenderer } from './presentation/battleRenderer';
 import { WasmBattleStage } from './presentation/wasmBattleStage';
@@ -32,7 +40,10 @@ import {
 } from './wasm/fireredWasmClient';
 import {
   bagModalHtml,
-  martModalHtml,
+  boxSwapModalHtml,
+  gymEntryModalHtml,
+  gymLossModalHtml,
+  moveLearnModalHtml,
   partyModalHtml,
   pcBoxModalHtml,
   summaryModalHtml,
@@ -40,40 +51,55 @@ import {
   type SummaryPage,
 } from './presentation/hudTemplates';
 import { GameStore } from './core/gameStore';
-import type { BagInventory, BadgeInfo } from './core/gameState';
+import type { BagInventory, BadgeInfo, GameState } from './core/gameState';
+import { EVENT_CONFIG, getLevelCap } from './core/eventConfig';
+import {
+  GymTicketSync,
+  findGymForBuilding,
+  getGymLossHint,
+  parseGymQrPayload,
+  type ActiveGymTicket,
+} from './core/gyms';
+import {
+  applyLearnedMove,
+  collectUnlearnedLevelMoves,
+  reconcilePostBattleProgression,
+  type PendingMoveLearn,
+  type PreBattleMonSnapshot,
+} from './core/progression';
 import {
   getPocketEntries as buildPocketEntries,
   itemDisplayName,
-  POKEMART_STOCK,
   type BagPocket,
   type BagEntry,
 } from './core/inventory';
+import { SaveSyncController } from './net/saveSync';
 import { localStorageAdapter, type StorageAdapter } from './storage/browserStorage';
+import type { EventConfig, GymConfig, GymLossHint } from '../../shared/protocol';
 
 export type { BagInventory, BadgeInfo } from './core/gameState';
-
-const SAVE_STORAGE_KEY = 'pokegrid_gamestate_v2';
-
-const GYM_CHALLENGERS = [
-  { slug: 'leader_brock', badgeId: 'stone' },
-  { slug: 'leader_misty', badgeId: 'tide' },
-  { slug: 'leader_lt_surge', badgeId: 'spark' },
-  { slug: 'leader_erika', badgeId: 'leaf' },
-  { slug: 'leader_koga', badgeId: 'gale' },
-  { slug: 'leader_sabrina', badgeId: 'frost' },
-  { slug: 'leader_blaine', badgeId: 'flame' },
-  { slug: 'leader_giovanni', badgeId: 'crown' },
-] as const;
 
 export interface HudCallbacks {
   onToast: (msg: string, ms?: number) => void;
   onBattleStateChanged: (inBattle: boolean) => void;
+  onEncounterOfferChanged?: (offer: EncounterOffer | null) => void;
+  onInventoryChanged?: () => void;
   onOpenAdminFromCard?: () => void;
   onOpenCustomizer?: () => void;
 }
 
 type PartyContext = 'overworld' | 'bag-item' | 'battle-switch';
-type ActiveModal = 'party' | 'bag' | 'trainer' | 'summary' | 'mart' | 'pc' | null;
+type ActiveModal =
+  | 'party'
+  | 'bag'
+  | 'trainer'
+  | 'summary'
+  | 'pc'
+  | 'move-learn'
+  | 'box-swap'
+  | 'gym-entry'
+  | 'gym-loss'
+  | null;
 
 export class GameHud {
   private readonly layer: HTMLElement;
@@ -91,9 +117,25 @@ export class GameHud {
   private readonly sound = new BattleSoundEngine();
   private readonly animations: AnimationQueue;
   private readonly battleRenderer: BattleStageRenderer;
-  private readonly storage: StorageAdapter;
-  private readonly encounterTracker = new WildEncounterRateTracker();
-  private wasInTallGrass = false;
+  private readonly saveSync: SaveSyncController;
+  private syncSender: ((version: number, state: GameState) => void) | null = null;
+  private readonly encounters: EncounterTriggerController;
+  private readonly gymSync: GymTicketSync;
+  private gymEnterSender: ((code: string) => void) | null = null;
+  private gymResultSender: ((ticketId: string, won: boolean) => void) | null = null;
+  private gymOnlineChecker: (() => boolean) | null = null;
+  private activeGymModalConfig: GymConfig | null = null;
+  private activeGymLossView: { hint: GymLossHint; cooldownUntilMs: number } | null = null;
+  private activeGymTicket: ActiveGymTicket | null = null;
+  private lastSentGymTicketId: string | null = null;
+  private gymCooldowns: Record<string, number> = {};
+  private serverClockOffsetMs = 0;
+  private gymRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private qrStream: MediaStream | null = null;
+  private qrRafId: number | null = null;
+  private pendingBoxSwapIdx: number | null = null;
+  private lastPlayerRow = 0;
+  private lastPlayerCol = 0;
 
   public get party(): MonInstance[] { return this.store.party; }
   public get bag(): BagInventory { return this.store.bag; }
@@ -123,13 +165,15 @@ export class GameHud {
   private summaryMonIdx = 0;
   private summaryPage: SummaryPage = 'info';
   private summaryMoveIdx = 0;
-  private selectedMartSlug = 'poke_ball';
 
   private selectedMoveIdx = 0;
   private isAnimatingBattle = false;
   private activeTrainerBadgeId: string | null = null;
   private activeTrainerId: string | null = null;
-  private activeTrainerRewardMoney = 0;
+  private activeTrainerIsGym = false;
+  private eventConfig: EventConfig = EVENT_CONFIG;
+  private preBattleSnapshots: PreBattleMonSnapshot[] = [];
+  private pendingMoveLearns: PendingMoveLearn[] = [];
   private wasmEnginePromise: Promise<FireRedWasmEngine> | null = null;
   private wasmStage: WasmBattleStage | null = null;
   private wasmLoading = false;
@@ -146,9 +190,19 @@ export class GameHud {
     scheduler?: Scheduler,
     storage: StorageAdapter = localStorageAdapter
   ) {
-    this.storage = storage;
     this.store = new GameStore(createDefaultProfile({ hasCompletedOnboarding: true }), engine.db, engine.rng);
-    const saved = parseGameState(this.storage.getItem(SAVE_STORAGE_KEY));
+    this.encounters = new EncounterTriggerController({ db: engine.db, rng: engine.rng });
+    this.gymSync = new GymTicketSync(storage, EVENT_CONFIG.gymMinBattleSec ?? 45);
+    this.saveSync = new SaveSyncController({
+      storage,
+      sendSync: (version, state) => this.syncSender?.(version, state),
+      onHydrate: (state, _version, message) => {
+        this.store.hydrate(state);
+        this.callbacks.onInventoryChanged?.();
+        if (message) this.callbacks.onToast(message, 2400);
+      },
+    });
+    const saved = this.saveSync.getInitialState();
     if (saved) {
       this.store.hydrate(saved);
     }
@@ -249,8 +303,399 @@ export class GameHud {
     });
   }
 
-  public saveProgress(): void {
-    this.storage.setItem(SAVE_STORAGE_KEY, serializeGameState(this.store.state));
+  public setSaveSyncSender(sender: (version: number, state: GameState) => void): void {
+    this.syncSender = sender;
+  }
+
+  public setEventConfig(config: EventConfig): void {
+    this.eventConfig = config;
+    this.encounters.setConfig(config);
+  }
+
+  public setGymSenders(
+    sendEnter: (code: string) => void,
+    sendResult: (ticketId: string, won: boolean) => void,
+    isOnline: () => boolean
+  ): void {
+    this.gymEnterSender = sendEnter;
+    this.gymResultSender = sendResult;
+    this.gymOnlineChecker = isOnline;
+  }
+
+  public setServerClockOffset(serverNow: number): void {
+    this.serverClockOffsetMs = serverNow - Date.now();
+  }
+
+  private getServerNow(): number {
+    return Date.now() + this.serverClockOffsetMs;
+  }
+
+  public syncGymCooldowns(cooldowns: Record<string, number>): void {
+    this.gymCooldowns = { ...cooldowns };
+  }
+
+  public getGymForBuilding(buildingId: number): GymConfig | null {
+    return findGymForBuilding(buildingId, this.eventConfig.gyms);
+  }
+
+  public flushPendingGymResults(): void {
+    if (this.gymRetryTimer !== null) {
+      clearTimeout(this.gymRetryTimer);
+      this.gymRetryTimer = null;
+    }
+    const online = this.gymOnlineChecker ? this.gymOnlineChecker() : false;
+    if (!online || !this.gymResultSender) return;
+    const nowMs = this.getServerNow();
+    const pending = this.gymSync.getPendingResults();
+    let nextWaitMs: number | null = null;
+    for (const r of pending) {
+      if (nowMs >= r.sendAfterMs) {
+        this.lastSentGymTicketId = r.ticketId;
+        this.gymResultSender(r.ticketId, r.won);
+      } else {
+        const wait = r.sendAfterMs - nowMs;
+        nextWaitMs = nextWaitMs === null ? wait : Math.min(nextWaitMs, wait);
+      }
+    }
+    if (nextWaitMs !== null) {
+      this.gymRetryTimer = setTimeout(() => {
+        this.gymRetryTimer = null;
+        this.flushPendingGymResults();
+      }, Math.min(nextWaitMs + 250, 60_000));
+    }
+  }
+
+  public handleGymTicket(ticket: ActiveGymTicket): void {
+    this.stopQrScan();
+    if (this.activeModal === 'gym-entry') {
+      this.closeModal();
+    }
+    this.startGymBattle(ticket);
+  }
+
+  public handleGymDenied(reason: string): void {
+    if (this.activeModal === 'gym-entry') {
+      const errEl = this.modalBody.querySelector('#pg-gym-error');
+      if (errEl) errEl.textContent = reason;
+      const submitBtn = this.modalBody.querySelector<HTMLButtonElement>('#pg-gym-submit');
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'ENTER GYM';
+      }
+    }
+    this.callbacks.onToast(reason, 2800);
+  }
+
+  public handleBadgeGranted(msg: {
+    gymId: string;
+    badgeId: string;
+    total: number;
+    qualified: boolean;
+    qualifiedAt: number | null;
+  }): void {
+    for (const r of this.gymSync.getPendingResults()) {
+      if (r.gymId === msg.gymId && r.won) {
+        this.gymSync.ackResult(r.ticketId);
+      }
+    }
+    this.store.earnBadge(msg.badgeId);
+    delete this.gymCooldowns[msg.gymId];
+    this.commitSave();
+    this.callbacks.onInventoryChanged?.();
+    const badge = this.badges.find((b) => b.id === msg.badgeId);
+    const label = badge ? badge.name : msg.badgeId;
+    const qualSuffix =
+      msg.qualified && msg.total === (this.eventConfig.badgesRequired ?? 4)
+        ? ' You qualified for the League!'
+        : '';
+    this.callbacks.onToast(`Earned the ${label}! (${msg.total} badges)${qualSuffix}`, 3600);
+  }
+
+  public handleGymLossRecorded(msg: {
+    gymId: string;
+    badgeId: string;
+    cooldownUntil: number;
+    hint: GymLossHint;
+  }): void {
+    for (const r of this.gymSync.getPendingResults()) {
+      if (r.gymId === msg.gymId && !r.won) {
+        this.gymSync.ackResult(r.ticketId);
+      }
+    }
+    this.gymCooldowns[msg.gymId] = msg.cooldownUntil;
+    const cdSec = Math.max(0, Math.ceil((msg.cooldownUntil - this.getServerNow()) / 1000));
+    if (this.activeModal === 'gym-loss' && this.activeGymLossView?.hint.gymId === msg.gymId) {
+      this.activeGymLossView.cooldownUntilMs = msg.cooldownUntil;
+      const cdEl = this.modalBody.querySelector('#pg-gym-loss-cd');
+      if (cdEl) {
+        const mins = Math.floor(cdSec / 60);
+        const secs = cdSec % 60;
+        cdEl.textContent = cdSec > 0 ? `${mins}:${String(secs).padStart(2, '0')}` : 'none';
+      }
+      return;
+    }
+    this.activeGymLossView = { hint: msg.hint, cooldownUntilMs: msg.cooldownUntil };
+    if (!this.isBattleActive) {
+      this.activeModal = 'gym-loss';
+      this.modalOverlay.classList.add('visible');
+      this.renderModal();
+    }
+  }
+
+  public handleGymError(code: string, message: string): void {
+    if (code === 'battle_too_short') {
+      if (this.lastSentGymTicketId) {
+        this.gymSync.deferResult(this.lastSentGymTicketId, this.getServerNow() + 5000);
+      }
+      if (this.gymRetryTimer === null) {
+        this.gymRetryTimer = setTimeout(() => {
+          this.gymRetryTimer = null;
+          this.flushPendingGymResults();
+        }, 5000);
+      }
+      return;
+    }
+    if (
+      code === 'ticket_invalid' ||
+      code === 'ticket_not_owned' ||
+      code === 'ticket_used' ||
+      code === 'ticket_expired' ||
+      code === 'badge_already_held'
+    ) {
+      if (this.lastSentGymTicketId) {
+        this.gymSync.ackResult(this.lastSentGymTicketId);
+      }
+    }
+    this.callbacks.onToast(message, 2800);
+  }
+
+  private stopQrScan(): void {
+    if (this.qrRafId !== null) {
+      cancelAnimationFrame(this.qrRafId);
+      this.qrRafId = null;
+    }
+    if (this.qrStream) {
+      for (const track of this.qrStream.getTracks()) {
+        track.stop();
+      }
+      this.qrStream = null;
+    }
+  }
+
+  private startQrScan(): void {
+    this.stopQrScan();
+    const errEl = this.modalBody.querySelector('#pg-gym-error');
+    const wrap = this.modalBody.querySelector<HTMLElement>('#pg-gym-qr-wrap');
+    const video = this.modalBody.querySelector<HTMLVideoElement>('#pg-gym-qr-video');
+    if (!wrap || !video) return;
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      if (errEl) errEl.textContent = 'Camera unavailable on this device — type the printed gym code below.';
+      return;
+    }
+    if (errEl) errEl.textContent = '';
+    void navigator.mediaDevices
+      .getUserMedia({ video: { facingMode: 'environment' } })
+      .then((stream) => {
+        if (this.activeModal !== 'gym-entry') {
+          for (const t of stream.getTracks()) t.stop();
+          return;
+        }
+        this.qrStream = stream;
+        video.srcObject = stream;
+        wrap.style.display = 'flex';
+        void video.play().catch(() => {});
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        const scanFrame = () => {
+          if (!this.qrStream || this.activeModal !== 'gym-entry') return;
+          if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0 && ctx) {
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+            const decoded = jsQR(img.data, img.width, img.height);
+            if (decoded?.data) {
+              const code = parseGymQrPayload(decoded.data);
+              this.stopQrScan();
+              wrap.style.display = 'none';
+              if (code) {
+                this.submitGymCode(code);
+                return;
+              }
+            }
+          }
+          this.qrRafId = requestAnimationFrame(scanFrame);
+        };
+        this.qrRafId = requestAnimationFrame(scanFrame);
+      })
+      .catch(() => {
+        if (errEl) errEl.textContent = 'Camera permission denied — type the printed gym code below.';
+      });
+  }
+
+  private submitGymCode(rawCode: string): void {
+    const code = parseGymQrPayload(rawCode);
+    const errEl = this.modalBody.querySelector('#pg-gym-error');
+    if (!code) {
+      if (errEl) errEl.textContent = 'Enter a valid gym code.';
+      return;
+    }
+    const online = this.gymOnlineChecker ? this.gymOnlineChecker() : false;
+    if (!online || !this.gymEnterSender) {
+      if (errEl) errEl.textContent = 'You must be online to enter a gym.';
+      return;
+    }
+    if (errEl) errEl.textContent = '';
+    const submitBtn = this.modalBody.querySelector<HTMLButtonElement>('#pg-gym-submit');
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'CHECKING...';
+    }
+    this.gymEnterSender(code);
+  }
+
+  private getCurrentLevelCap(): number {
+    return getLevelCap(this.store.badges, this.eventConfig.levelCaps);
+  }
+
+  private getHighestPartyLevel(): number {
+    return this.store.party.reduce((max, m) => Math.max(max, m.level), 1);
+  }
+
+  private playEncounterAlert(): void {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      try {
+        navigator.vibrate([120, 60, 120]);
+      } catch {
+        // Ignore vibration permission errors
+      }
+    }
+    this.sound.playSfx('encounter_alert');
+    if (typeof document !== 'undefined') {
+      const flash = document.createElement('div');
+      flash.className = 'pg-encounter-flash';
+      document.body.appendChild(flash);
+      window.setTimeout(() => flash.remove(), 450);
+    }
+  }
+
+  private emitEncounterOffer(offer: EncounterOffer): void {
+    this.playEncounterAlert();
+    this.callbacks.onEncounterOfferChanged?.(offer);
+  }
+
+  public handleManualStepEncounter(row: number, col: number, sem: number, nowMs = Date.now()): EncounterOffer | null {
+    this.lastPlayerRow = row;
+    this.lastPlayerCol = col;
+    if (this.isOverlayOpen()) return null;
+    const offer = this.encounters.onManualStep({
+      row,
+      col,
+      sem,
+      nowMs,
+      highestPartyLevel: this.getHighestPartyLevel(),
+      levelCap: this.getCurrentLevelCap(),
+      isAllowedByRepel: (lv) => isWildAllowedByRepel(this.store.party, lv, this.store.repelSteps),
+    });
+    if (offer) this.emitEncounterOffer(offer);
+    return offer;
+  }
+
+  public handleGpsMoveEncounter(
+    row: number,
+    col: number,
+    distanceM: number,
+    onOrNextToGrass: boolean,
+    nowMs = Date.now()
+  ): EncounterOffer | null {
+    this.lastPlayerRow = row;
+    this.lastPlayerCol = col;
+    if (this.isOverlayOpen()) return null;
+    const offer = this.encounters.onGpsMove({
+      row,
+      col,
+      distanceM,
+      onOrNextToGrass,
+      nowMs,
+      highestPartyLevel: this.getHighestPartyLevel(),
+      levelCap: this.getCurrentLevelCap(),
+      isAllowedByRepel: (lv) => isWildAllowedByRepel(this.store.party, lv, this.store.repelSteps),
+    });
+    if (offer) this.emitEncounterOffer(offer);
+    return offer;
+  }
+
+  public tickEncounters(nowMs = Date.now()): void {
+    if (this.encounters.tick(nowMs)) {
+      this.callbacks.onEncounterOfferChanged?.(null);
+      this.callbacks.onToast('The wild creature slipped away...', 1800);
+    }
+  }
+
+  public acceptPendingEncounter(nowMs = Date.now()): boolean {
+    if (this.isBattleActive) return false;
+    const offer = this.encounters.acceptPendingOffer(nowMs);
+    this.callbacks.onEncounterOfferChanged?.(null);
+    if (!offer) {
+      this.callbacks.onToast('Nothing is there anymore...', 1600);
+      return false;
+    }
+    this.startWildEncounter(offer.species, offer.level, offer.terrain, offer.moves);
+    return true;
+  }
+
+  private openBoxSwap(boxIdx: number): void {
+    if (!this.store.pcBox[boxIdx]) return;
+    this.pendingBoxSwapIdx = boxIdx;
+    this.activeModal = 'box-swap';
+    this.modalOverlay.classList.add('visible');
+    this.renderModal();
+  }
+
+  private snapshotPreBattleMons(): void {
+    this.preBattleSnapshots = this.store.party.map((m) => ({
+      species: m.species,
+      level: m.level,
+      exp: m.exp,
+      moveIds: m.moves.map((mv) => mv.moveId),
+    }));
+  }
+
+  private advancePendingMoveLearn(): void {
+    if (this.pendingMoveLearns.length === 0) {
+      this.closeModal();
+      return;
+    }
+    this.activeModal = 'move-learn';
+    this.modalOverlay.classList.add('visible');
+    this.renderModal();
+  }
+
+  public commitSave(): void {
+    this.saveSync.commit(this.store.state);
+  }
+
+  public applyServerState(state: GameState, version: number, message?: string): void {
+    this.saveSync.setInBattle(this.isBattleActive);
+    this.saveSync.applyServerState(state, version, message);
+  }
+
+  public handleAuthOkSave(serverVersion: number, serverState: GameState | null): void {
+    this.saveSync.setInBattle(this.isBattleActive);
+    this.saveSync.onAuthOk(serverVersion, serverState);
+  }
+
+  public handleSaveOk(version: number): void {
+    this.saveSync.onSaveOk(version);
+  }
+
+  public handleSaveConflict(serverVersion: number, serverState: GameState | null): void {
+    this.saveSync.setInBattle(this.isBattleActive);
+    this.saveSync.onSaveConflict(serverVersion, serverState);
+  }
+
+  public handleSaveRejected(): void {
+    this.saveSync.onSaveRejected();
   }
 
   public openPvpLobby(): void {
@@ -258,13 +703,6 @@ export class GameHud {
     this.activeModal = null;
     this.modalWindow.className = 'fr-modal-window';
     this.modalOverlay.classList.add('visible');
-
-    let activeLink: PvpLinkClient | null = null;
-    const closeLobby = () => {
-      activeLink?.leave();
-      activeLink = null;
-      this.closeModal();
-    };
 
     const partyPills = this.party
       .map((m) => `<span class="pg-pvp-mon-chip">${m.name} Lv${m.level}</span>`)
@@ -276,214 +714,17 @@ export class GameHud {
           <strong>LINK CABLE PVP ARENA</strong>
           <button type="button" class="fr-cmd-btn" id="pg-pvp-close">CLOSE</button>
         </div>
-        <div class="pg-pvp-sub">Challenge a friend on another tab or LAN relay, or spar an AI Link opponent!</div>
+        <div class="pg-pvp-sub">PvP battles now run authoritatively on the game server (wired in Step 6).</div>
         <div class="pg-pvp-party-strip">${partyPills}</div>
-        <div class="pg-pvp-room-row">
-          <label for="pg-pvp-room">ROOM CODE</label>
-          <input id="pg-pvp-room" type="text" maxlength="8" value="GRID" />
-          <button type="button" class="fr-cmd-btn" id="pg-pvp-rand">RANDOM</button>
-        </div>
-        <div class="pg-pvp-actions">
-          <button type="button" class="fr-cmd-btn primary" id="pg-pvp-join">JOIN LINK ROOM</button>
-          <button type="button" class="fr-cmd-btn" id="pg-pvp-spar">LINK SPAR (AI)</button>
-        </div>
-        <div class="pg-pvp-status" id="pg-pvp-status">Ready to connect. Share a Room Code with Player 2!</div>
+        <div class="pg-pvp-status" id="pg-pvp-status">Ready once server PvP is enabled in Step 6.</div>
       </div>
     `;
 
-    const statusEl = this.modalBody.querySelector<HTMLElement>('#pg-pvp-status')!;
-    const roomInput = this.modalBody.querySelector<HTMLInputElement>('#pg-pvp-room')!;
-
-    this.modalBody.querySelector('#pg-pvp-close')?.addEventListener('click', closeLobby);
-    this.modalBody.querySelector('#pg-pvp-rand')?.addEventListener('click', () => {
-      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-      let code = '';
-      for (let i = 0; i < 4; i++) code += chars[Math.floor(Math.random() * chars.length)];
-      roomInput.value = code;
-    });
-
-    this.modalBody.querySelector('#pg-pvp-join')?.addEventListener('click', () => {
-      const code = roomInput.value.trim().toUpperCase() || 'GRID';
-      roomInput.value = code;
-      activeLink?.leave();
-      activeLink = this.connectPvpRoom(code, (s) => {
-        statusEl.textContent = s;
-      });
-    });
-
-    this.modalBody.querySelector('#pg-pvp-spar')?.addEventListener('click', () => {
-      activeLink?.leave();
-      activeLink = null;
-      this.closeModal();
-      const mirrorParty = this.party.map((m) => structuredClone(m));
-      const session = createPvpSession(
-        Math.floor(Math.random() * 0x7fffffff) || 2025,
-        {
-          name: this.trainerProfile.name,
-          archetype: this.trainerProfile.archetype,
-          cardDataUrl: this.bakedCardDataUrl ?? undefined,
-        },
-        this.party,
-        { name: 'LINK RIVAL', archetype: 'ace' },
-        mirrorParty
-      );
-      this.launchPvpBattle(session, null);
-    });
+    this.modalBody.querySelector('#pg-pvp-close')?.addEventListener('click', () => this.closeModal());
   }
 
-  public joinPvpRoom(roomCode: string): void {
+  public joinPvpRoom(_roomCode: string): void {
     this.openPvpLobby();
-    const roomInput = this.modalBody.querySelector<HTMLInputElement>('#pg-pvp-room');
-    const statusEl = this.modalBody.querySelector<HTMLElement>('#pg-pvp-status');
-    if (roomInput) roomInput.value = roomCode;
-    this.connectPvpRoom(roomCode, (s) => {
-      if (statusEl) statusEl.textContent = s;
-    });
-  }
-
-  private connectPvpRoom(code: string, onStatus: (s: string) => void): PvpLinkClient {
-    const link = new PvpLinkClient({
-      onStatus,
-      onPeerMatched: (peer, sharedSeed) => {
-        this.closeModal();
-        const session = createPvpSession(
-          sharedSeed,
-          {
-            name: this.trainerProfile.name,
-            archetype: this.trainerProfile.archetype,
-            cardDataUrl: this.bakedCardDataUrl ?? undefined,
-          },
-          this.party,
-          peer.trainer,
-          peer.party
-        );
-        this.launchPvpBattle(session, link);
-      },
-      onPeerAction: () => {},
-      onPeerSwitch: () => {},
-      onPeerLeft: () => {
-        onStatus(`Opponent disconnected from room ${code}.`);
-      },
-    });
-    link.joinRoom(
-      code,
-      {
-        name: this.trainerProfile.name,
-        archetype: this.trainerProfile.archetype,
-        cardDataUrl: this.bakedCardDataUrl ?? undefined,
-      },
-      this.party
-    );
-    return link;
-  }
-
-  private launchPvpBattle(session: PvpSessionState, linkClient: PvpLinkClient | null): void {
-    if (this.isBattleActive) return;
-    this.wasmLoading = true;
-    this.sound.unlock();
-    this.sound.playEncounterStart();
-    this.callbacks.onBattleStateChanged(true);
-    const transitionDone = this.playEncounterTransition();
-
-    void Promise.all([this.getWasmEngine(), transitionDone])
-      .then(([wasm]) => {
-        this.wasmLoading = false;
-        this.closeModal();
-        this.closeDialogue();
-        this.sound.wasmAudio.pauseForBattle();
-        this.battleOverlay.classList.add('visible');
-        this.battleOverlay.innerHTML = '';
-
-        // Snapshot overworld party so Link Battle starts at full HP/PP without mutating PVE state
-        const savedOverworldParty = structuredClone(this.store.state.party);
-        this.store.state.party = structuredClone(session.myParty);
-        wasm.syncStateToWasm(this.store.state, this.engine.db);
-        wasm.syncPeerPartyToWasm(session.peerParty, this.engine.db);
-        wasm.startPvpBattle(session.seed, 'building');
-
-        let queuedPeerAction: { kind: 0 | 1 | 2; idx: number } | null = null;
-        let enemyWaitingNow = false;
-
-        const feedEnemyAction = (kind: 0 | 1 | 2, idx: number) => {
-          if (enemyWaitingNow && this.wasmStage) {
-            enemyWaitingNow = false;
-            this.wasmStage.submitEnemyAction(kind, idx);
-          } else {
-            queuedPeerAction = { kind, idx };
-          }
-        };
-
-        if (linkClient) {
-          const anyLink = linkClient as unknown as { callbacks: Record<string, unknown> };
-          anyLink.callbacks.onPeerAction = (_turn: number, action: PvpAction) => {
-            if (action.kind === 'move') feedEnemyAction(0, action.moveIdx);
-            else if (action.kind === 'switch') feedEnemyAction(1, action.partyIdx);
-          };
-          anyLink.callbacks.onPeerSwitch = (partyIdx: number) => {
-            feedEnemyAction(2, partyIdx);
-          };
-          anyLink.callbacks.onPeerLeft = () => {
-            this.callbacks.onToast(`${session.peer.name} disconnected from Link Battle!`, 2600);
-          };
-        }
-
-        this.wasmIsTrainerBattle = true;
-        this.activeTrainerBadgeId = null;
-        this.activeTrainerId = null;
-        this.activeTrainerRewardMoney = 0;
-
-        this.wasmStage = new WasmBattleStage(this.battleOverlay, wasm, this.engine.db, this.sound, {
-          onNeedBag: () => {
-            wasm.syncWasmToState(this.store.state, this.engine.db, BattleOutcome.NONE);
-            this.openBag(true);
-          },
-          onNeedSwitch: () => {
-            wasm.syncWasmToState(this.store.state, this.engine.db, BattleOutcome.NONE);
-            this.openPartyScreen('battle-switch', { forced: wasm.isForcedSwitch() });
-          },
-          onNeedEnemyAction: () => {
-            enemyWaitingNow = true;
-            if (!linkClient) {
-              const pick = Math.floor(Math.random() * 4);
-              feedEnemyAction(0, pick);
-              return;
-            }
-            if (queuedPeerAction) {
-              const act = queuedPeerAction;
-              queuedPeerAction = null;
-              feedEnemyAction(act.kind, act.idx);
-            } else {
-              this.callbacks.onToast(`Waiting for ${session.peer.name}...`, 1500);
-            }
-          },
-          onBattleFinished: (outcome) => {
-            linkClient?.leave();
-            this.store.state.party = savedOverworldParty;
-            this.wasmStage?.unmount();
-            this.wasmStage = null;
-            this.sound.wasmAudio.resumeAfterBattle();
-            this.wasmLoading = false;
-            this.wasmIsTrainerBattle = false;
-            this.closeModal();
-            this.battleOverlay.classList.remove('visible');
-            this.callbacks.onBattleStateChanged(false);
-            const msg =
-              outcome === BattleOutcome.WON
-                ? `PVP Victory! Defeated ${session.peer.name}!`
-                : outcome === BattleOutcome.LOST
-                  ? `${session.peer.name} won the Link Battle!`
-                  : 'Link Battle finished!';
-            this.callbacks.onToast(msg, 2800);
-          },
-        });
-        this.wasmStage.mount();
-      })
-      .catch((err) => {
-        linkClient?.leave();
-        this.wasmLoading = false;
-        this.callbacks.onBattleStateChanged(false);
-        console.error('[PokeGrid] WASM PVP failed to start', err);
-      });
   }
 
   public bindCompassAction(handler: () => void): void {
@@ -511,13 +752,13 @@ export class GameHud {
   /** Plays the canonical FireRed overworld track for the current surface. */
   public setOverworldMusic(sem: number): void {
     const song =
-      sem === 2 // SEM_TALL_GRASS
+      sem === SEM_TALL_GRASS
         ? FireRedBgm.VIRIDIAN_FOREST
-        : sem === 5 // SEM_ROAD_MAIN
+        : sem === SEM_ROAD_MAIN
           ? FireRedBgm.ROUTE_3
-          : sem === 7 // SEM_ROAD_PATH
+          : sem === SEM_ROAD_PATH
             ? FireRedBgm.ROUTE_24
-            : sem === 1 // SEM_WATER
+            : sem === SEM_WATER
               ? FireRedBgm.ROUTE_11
               : FireRedBgm.ROUTE_1;
     this.sound.setOverworldSong(song);
@@ -536,30 +777,9 @@ export class GameHud {
       }
     }
     if (this.store.stepsWalked % 10 === 0) {
-      this.saveProgress();
+      this.commitSave();
     }
     return res;
-  }
-
-  /** Authentic FireRed tall grass step check honoring Repel, Cleanse Tag, Illuminate & Stench. */
-  public checkGrassEncounterStep(inTallGrass: boolean): boolean {
-    const enteringGrass = inTallGrass && !this.wasInTallGrass;
-    this.wasInTallGrass = inTallGrass;
-    if (!inTallGrass || this.isOverlayOpen()) return false;
-    const triggered = this.encounterTracker.shouldTrigger(
-      20,
-      this.store.activeLead,
-      this.store.repelSteps > 0,
-      this.engine.rng,
-      enteringGrass
-    );
-    if (!triggered) return false;
-    const candidate = this.engine.rollWildEncounter('MAP_ROUTE1');
-    if (!isWildAllowedByRepel(this.store.party, candidate.level, this.store.repelSteps)) {
-      return false;
-    }
-    this.startWildEncounter(candidate.species, candidate.level, 'longgrass');
-    return true;
   }
 
   public isDialogueOpen(): boolean {
@@ -605,14 +825,24 @@ export class GameHud {
           label: 'Heal Team',
           primary: true,
           onClick: () => {
-            this.store.healParty(true);
-            this.saveProgress();
+            const targetPotions = this.eventConfig.startPotions;
+            const targetPokeBalls = this.eventConfig.startBalls;
+            const targetGreatBalls = this.eventConfig.greatBallRefill ?? 5;
+            const greatBadgeReq = this.eventConfig.greatBallBadgeCount ?? 2;
+            const hasGreat = this.store.badges.filter((b) => b.earned).length >= greatBadgeReq;
+            this.store.healAtCentre(targetPotions, targetPokeBalls, targetGreatBalls, greatBadgeReq);
+            this.commitSave();
+            this.callbacks.onInventoryChanged?.();
             this.sound.playSfx('ui_heal');
-            this.closeModal();
-            this.callbacks.onToast('Your party was restored to full HP & PP!');
+            this.closeDialogue();
+            this.callbacks.onToast(
+              hasGreat
+                ? `Party restored! Poké Balls (${targetPokeBalls}), Great Balls (${targetGreatBalls}) & Potions (${targetPotions}) refilled.`
+                : `Party restored! Poké Balls (${targetPokeBalls}) & Potions (${targetPotions}) refilled.`
+            );
           },
         },
-        { label: 'No thanks', onClick: () => this.closeModal() },
+        { label: 'No thanks', onClick: () => this.closeDialogue() },
       ]);
       return;
     }
@@ -625,17 +855,11 @@ export class GameHud {
           label: btnLabel,
           primary: true,
           onClick: () => {
-            this.closeModal();
-            this.startTrainerBattle(
-              npc.trainerSlug!,
-              'grass',
-              undefined,
-              npc.id,
-              npc.rewardMoney ?? 120
-            );
+            this.closeDialogue();
+            this.startTrainerBattle(npc.trainerSlug!, 'grass', undefined, npc.id);
           },
         },
-        { label: 'Later', onClick: () => this.closeModal() },
+        { label: 'Later', onClick: () => this.closeDialogue() },
       ]);
     }
   }
@@ -647,11 +871,22 @@ export class GameHud {
           label: 'HEAL TEAM',
           primary: true,
           onClick: () => {
-            this.store.healParty(true);
+            const targetPotions = this.eventConfig.startPotions;
+            const targetPokeBalls = this.eventConfig.startBalls;
+            const targetGreatBalls = this.eventConfig.greatBallRefill ?? 5;
+            const greatBadgeReq = this.eventConfig.greatBallBadgeCount ?? 2;
+            const hasGreat = this.store.badges.filter((b) => b.earned).length >= greatBadgeReq;
+            this.store.healAtCentre(targetPotions, targetPokeBalls, targetGreatBalls, greatBadgeReq);
             this.sound.playSfx('ui_heal');
-            this.saveProgress();
+            this.commitSave();
+            this.callbacks.onInventoryChanged?.();
             this.closeDialogue();
-            this.callbacks.onToast('Team restored to full HP, PP & status cured!', 2400);
+            this.callbacks.onToast(
+              hasGreat
+                ? `Team restored! Poké Balls (${targetPokeBalls}), Great Balls (${targetGreatBalls}) & Potions (${targetPotions}) refilled.`
+                : `Team restored! Poké Balls (${targetPokeBalls}) & Potions (${targetPotions}) refilled.`,
+              2400
+            );
           },
         },
         {
@@ -667,44 +902,25 @@ export class GameHud {
     }
 
     if (bldg.kind === 'pokemart') {
-      this.showDialogue(`Welcome to ${bldg.name}! Browse FireRed Mart supplies or claim event stock?`, [
-        {
-          label: 'SHOP MART',
-          primary: true,
-          onClick: () => {
-            this.closeDialogue();
-            this.openModal('mart');
-          },
-        },
-        {
-          label: 'FREE +3',
-          onClick: () => {
-            this.store.restock();
-            this.saveProgress();
-            this.closeDialogue();
-            this.callbacks.onToast('Received +2 Poké Balls & +1 Potion!', 2400);
-          },
-        },
-        this.dismissDialogueButton('LEAVE'),
-      ]);
+      this.showDialogue(
+        `${bldg.name} is closed for the event. Visit a PokéCenter for free healing and Potion refills!`,
+        [this.dismissDialogueButton('CLOSE')]
+      );
+      return;
+    }
+
+    const gym = findGymForBuilding(bldg.id, this.eventConfig.gyms);
+    if (gym) {
+      this.closeDialogue();
+      this.activeGymModalConfig = gym;
+      this.activeModal = 'gym-entry';
+      this.modalOverlay.classList.add('visible');
+      this.renderModal();
       return;
     }
 
     if (bldg.kind.includes('gym')) {
-      const nextChallenge =
-        GYM_CHALLENGERS.find((g) => !this.store.badges.find((b) => b.id === g.badgeId)?.earned) ??
-        GYM_CHALLENGERS[0];
-      const trainer = this.engine.db.trainers?.[nextChallenge.slug];
-      const trainerLabel = trainer ? `${trainer.class} ${trainer.name}` : 'Gym Challenger';
-      this.showDialogue(`${bldg.name} — Challenge ${trainerLabel}?`, [
-        {
-          label: 'CHALLENGE',
-          primary: true,
-          onClick: () => {
-            this.closeDialogue();
-            this.startTrainerBattle(nextChallenge.slug, 'building', nextChallenge.badgeId);
-          },
-        },
+      this.showDialogue(`${bldg.name} — No gym is assigned to this building.`, [
         this.dismissDialogueButton('CLOSE'),
       ]);
       return;
@@ -758,7 +974,7 @@ export class GameHud {
     if (updateStarter && this.party.length > 0) {
       this.store.syncStarter(profile.starterSpecies as StarterSlug);
     }
-    this.saveProgress();
+    this.commitSave();
     if (this.activeModal === 'trainer') {
       this.renderModal();
     }
@@ -787,6 +1003,7 @@ export class GameHud {
   }
 
   public closeModal(): void {
+    this.stopQrScan();
     this.activeModal = null;
     this.pendingItemSlug = null;
     this.partyReturnToBag = false;
@@ -803,7 +1020,7 @@ export class GameHud {
   }
 
   private getPocketEntries(pocket: BagPocket): BagEntry[] {
-    return buildPocketEntries(this.engine.db, this.bag, pocket);
+    return buildPocketEntries(this.engine.db, this.bag, pocket).filter((e) => e.slug !== 'master_ball');
   }
 
   private renderModal(): void {
@@ -888,7 +1105,7 @@ export class GameHud {
               return;
             }
             this.sound.playSfx(res.evolvedFrom ? 'level_up' : 'ui_heal');
-            this.saveProgress();
+            this.commitSave();
             this.callbacks.onToast(res.message);
             this.returnToBag();
             return;
@@ -935,7 +1152,7 @@ export class GameHud {
           if (this.store.reorderLead(i)) {
             this.selectedPartyIdx = 0;
             this.sound.playSfx('ui_confirm');
-            this.saveProgress();
+            this.commitSave();
             this.callbacks.onToast(`${picked.name} set as Lead Creature!`, 1800);
             this.renderModal();
           } else {
@@ -1082,7 +1299,7 @@ export class GameHud {
           }
           const repRes = this.store.activateRepel(entry.slug);
           this.callbacks.onToast(repRes.message, 2200);
-          this.saveProgress();
+          this.commitSave();
           this.renderModal();
           return;
         }
@@ -1119,7 +1336,7 @@ export class GameHud {
           }
           const ashRes = this.store.useItemOnPartyMember(entry.slug, 0);
           this.callbacks.onToast(ashRes.message);
-          this.saveProgress();
+          this.commitSave();
           this.renderModal();
           return;
         }
@@ -1145,42 +1362,88 @@ export class GameHud {
       return;
     }
 
-    if (this.activeModal === 'mart') {
-      const entries = POKEMART_STOCK.map((st) => {
-        const rec = this.engine.db.items[st.slug];
-        const owned = st.pocket === 'balls' ? (this.bag.capsules[st.slug] ?? 0) : (this.bag.items[st.slug] ?? 0);
-        return {
-          slug: st.slug,
-          name: rec?.name ?? st.slug.toUpperCase(),
-          price: st.price,
-          desc: rec?.description ?? '',
-          icon: `/assets/ui/items/${st.slug}.png`,
-          owned,
-        };
+    if (this.activeModal === 'move-learn') {
+      const pending = this.pendingMoveLearns[0];
+      const mon = pending ? this.party[pending.slot] : undefined;
+      const mv = pending ? this.engine.db.moves[String(pending.moveId)] : undefined;
+      if (!pending || !mon || !mv) {
+        this.pendingMoveLearns.shift();
+        this.advancePendingMoveLearn();
+        return;
+      }
+      this.modalBody.innerHTML = moveLearnModalHtml({
+        mon,
+        newMove: {
+          moveId: mv.id,
+          name: mv.name,
+          typeName: this.engine.getTypeName(mv.type),
+          power: mv.power,
+          accuracy: mv.accuracy,
+          pp: mv.pp,
+          description: mv.description ?? '',
+        },
       });
-      this.modalBody.innerHTML = martModalHtml({
-        money: this.store.money,
-        selectedSlug: this.selectedMartSlug,
-        entries,
+      this.modalBody.querySelector('#fr-learn-add')?.addEventListener('click', () => {
+        const res = applyLearnedMove(this.engine.db, mon, mv.id);
+        this.sound.playSfx('level_up');
+        if (res.learned) {
+          this.callbacks.onToast(`${mon.name} learned ${mv.name}!`, 2200);
+          this.commitSave();
+        }
+        this.pendingMoveLearns.shift();
+        this.advancePendingMoveLearn();
       });
-      this.modalBody.querySelector('#fr-modal-close')?.addEventListener('click', () => {
-        this.sound.playSfx('ui_cancel');
-        this.closeModal();
-      });
-      this.modalBody.querySelectorAll<HTMLButtonElement>('[data-mart-slug]').forEach((row) => {
-        row.addEventListener('click', () => {
-          this.sound.playSfx('ui_cursor');
-          this.selectedMartSlug = row.dataset.martSlug ?? 'poke_ball';
-          this.renderModal();
+      this.modalBody.querySelectorAll<HTMLButtonElement>('[data-replace-move]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const replaceIdx = Number(btn.dataset.replaceMove);
+          const res = applyLearnedMove(this.engine.db, mon, mv.id, replaceIdx);
+          this.sound.playSfx('level_up');
+          if (res.learned) {
+            this.callbacks.onToast(`${mon.name} forgot ${res.replacedName} and learned ${mv.name}!`, 2400);
+            this.commitSave();
+          }
+          this.pendingMoveLearns.shift();
+          this.advancePendingMoveLearn();
         });
       });
-      this.modalBody.querySelector('#fr-mart-buy')?.addEventListener('click', () => {
-        const stock = POKEMART_STOCK.find((s) => s.slug === this.selectedMartSlug) ?? POKEMART_STOCK[0];
-        const res = this.store.buyMartItem(stock.slug, stock.price, stock.pocket, 1);
-        this.sound.playSfx(res.ok ? 'ui_confirm' : 'ui_cancel');
-        this.callbacks.onToast(res.message, 1800);
-        if (res.ok) this.saveProgress();
-        this.renderModal();
+      this.modalBody.querySelector('#fr-learn-skip')?.addEventListener('click', () => {
+        this.sound.playSfx('ui_cancel');
+        this.callbacks.onToast(`${mon.name} did not learn ${mv.name}.`, 1800);
+        this.pendingMoveLearns.shift();
+        this.advancePendingMoveLearn();
+      });
+      return;
+    }
+
+    if (this.activeModal === 'box-swap') {
+      const boxIdx = this.pendingBoxSwapIdx ?? this.store.pcBox.length - 1;
+      const newMon = this.store.pcBox[boxIdx];
+      if (!newMon) {
+        this.pendingBoxSwapIdx = null;
+        this.closeModal();
+        return;
+      }
+      this.modalBody.innerHTML = boxSwapModalHtml({
+        party: this.party,
+        newMon,
+      });
+      this.modalBody.querySelectorAll<HTMLButtonElement>('[data-swap-party]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const partyIdx = Number(btn.dataset.swapParty);
+          if (this.store.swapPartyWithBox(partyIdx, boxIdx)) {
+            this.sound.playSfx('ui_confirm');
+            this.commitSave();
+            this.callbacks.onToast(`Swapped ${newMon.name} into your party!`, 2400);
+          }
+          this.pendingBoxSwapIdx = null;
+          this.closeModal();
+        });
+      });
+      this.modalBody.querySelector('#fr-box-swap-keep')?.addEventListener('click', () => {
+        this.sound.playSfx('ui_cancel');
+        this.callbacks.onToast(`${newMon.name} stayed in Box 1.`, 1800);
+        this.pendingBoxSwapIdx = null;
+        this.closeModal();
       });
       return;
     }
@@ -1196,7 +1459,7 @@ export class GameHud {
           const idx = Number(btn.dataset.pcDeposit);
           if (this.store.depositToBox(idx)) {
             this.sound.playSfx('ui_confirm');
-            this.saveProgress();
+            this.commitSave();
             this.renderModal();
           }
         });
@@ -1206,11 +1469,77 @@ export class GameHud {
           const idx = Number(btn.dataset.pcWithdraw);
           if (this.store.withdrawFromBox(idx)) {
             this.sound.playSfx('ui_confirm');
-            this.saveProgress();
+            this.commitSave();
             this.renderModal();
           }
         });
       });
+      return;
+    }
+
+    if (this.activeModal === 'gym-entry') {
+      const gym = this.activeGymModalConfig;
+      if (!gym) {
+        this.closeModal();
+        return;
+      }
+      const alreadyEarned = Boolean(this.badges.find((b) => b.id === gym.badgeId)?.earned);
+      const cooldownUntil = this.gymCooldowns[gym.gymId] ?? 0;
+      const cooldownSec = Math.max(0, Math.ceil((cooldownUntil - this.getServerNow()) / 1000));
+      const isOnline = this.gymOnlineChecker ? this.gymOnlineChecker() : false;
+      const status = alreadyEarned
+        ? 'earned'
+        : cooldownSec > 0
+          ? 'cooldown'
+          : !isOnline
+            ? 'offline'
+            : 'ready';
+      const message = alreadyEarned
+        ? `You already hold the badge from ${gym.name}.`
+        : cooldownSec > 0
+          ? `Take a breather and train before challenging ${gym.name} again.`
+          : !isOnline
+            ? `Connect to the game server to challenge ${gym.name}.`
+            : `At ${gym.name}, scan the printed QR code or type the gym code to battle.`;
+      this.modalBody.innerHTML = gymEntryModalHtml({
+        gymName: gym.name,
+        status,
+        message,
+        isOnline,
+        cooldownSec,
+      });
+      this.modalBody.querySelector('#fr-modal-close')?.addEventListener('click', () => this.closeModal());
+      this.modalBody.querySelector('#pg-gym-scan-qr')?.addEventListener('click', () => this.startQrScan());
+      this.modalBody.querySelector('#pg-gym-qr-stop')?.addEventListener('click', () => {
+        this.stopQrScan();
+        const wrap = this.modalBody.querySelector<HTMLElement>('#pg-gym-qr-wrap');
+        if (wrap) wrap.style.display = 'none';
+      });
+      const codeInput = this.modalBody.querySelector<HTMLInputElement>('#pg-gym-code-input');
+      codeInput?.addEventListener('input', () => {
+        codeInput.value = parseGymQrPayload(codeInput.value);
+      });
+      this.modalBody.querySelector('#pg-gym-code-form')?.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        this.submitGymCode(codeInput?.value ?? '');
+      });
+      return;
+    }
+
+    if (this.activeModal === 'gym-loss') {
+      const loss = this.activeGymLossView;
+      if (!loss) {
+        this.closeModal();
+        return;
+      }
+      const cooldownSec = Math.max(0, Math.ceil((loss.cooldownUntilMs - this.getServerNow()) / 1000));
+      this.modalBody.innerHTML = gymLossModalHtml({ hint: loss.hint, cooldownSec });
+      const dismiss = () => {
+        this.activeGymLossView = null;
+        this.closeModal();
+      };
+      this.modalBody.querySelector('#fr-modal-close')?.addEventListener('click', dismiss);
+      this.modalBody.querySelector('#pg-gym-loss-ok')?.addEventListener('click', dismiss);
       return;
     }
 
@@ -1235,6 +1564,10 @@ export class GameHud {
   }
 
   private throwBallInBattle(capType: string): void {
+    if (capType === 'master_ball') {
+      this.callbacks.onToast('Master Balls are not permitted in this event!');
+      return;
+    }
     if (!this.isBattleActive) {
       this.callbacks.onToast('Out of those Balls!');
       return;
@@ -1311,14 +1644,19 @@ export class GameHud {
     this.wasmIsTrainerBattle = isTrainer;
     this.sound.wasmAudio.pauseForBattle();
     this.battleOverlay.classList.add('visible');
+    this.saveSync.setInBattle(true);
     this.callbacks.onBattleStateChanged(true);
     this.wasmStage = new WasmBattleStage(this.battleOverlay, wasm, this.engine.db, this.sound, {
       onNeedBag: () => {
-        wasm.syncWasmToState(this.store.state, this.engine.db, BattleOutcome.NONE);
+        wasm.syncWasmToState(this.store.state, this.engine.db, BattleOutcome.NONE, {
+          levelCap: this.getCurrentLevelCap(),
+        });
         this.openBag(true);
       },
       onNeedSwitch: () => {
-        wasm.syncWasmToState(this.store.state, this.engine.db, BattleOutcome.NONE);
+        wasm.syncWasmToState(this.store.state, this.engine.db, BattleOutcome.NONE, {
+          levelCap: this.getCurrentLevelCap(),
+        });
         this.openPartyScreen('battle-switch', { forced: wasm.isForcedSwitch() });
       },
       onBattleFinished: (outcome) => this.finishWasmBattle(wasm, outcome),
@@ -1327,30 +1665,75 @@ export class GameHud {
   }
 
   private finishWasmBattle(wasm: FireRedWasmEngine, outcome: BattleOutcome): void {
-    wasm.syncWasmToState(this.store.state, this.engine.db, outcome);
+    const levelCap = this.getCurrentLevelCap();
+    const prevBoxLen = this.store.pcBox.length;
+    wasm.syncWasmToState(this.store.state, this.engine.db, outcome, { levelCap });
+    const caughtToBox = outcome === BattleOutcome.CAUGHT && this.store.pcBox.length > prevBoxLen;
+    const prog = reconcilePostBattleProgression(
+      this.engine.db,
+      this.store.party,
+      this.preBattleSnapshots,
+      outcome,
+      { levelCap, benchXpShare: this.eventConfig.benchXpShare }
+    );
+    const wasGymBattle = this.activeTrainerIsGym;
+    const finishedGymTicket = this.activeGymTicket;
+    wasm.setCustomEnemy(false);
+
     let msg = 'Battle finished!';
-    if (outcome === BattleOutcome.WON) {
-      let badgeMsg = '';
+    let gymLossHint: GymLossHint | null = null;
+    if (finishedGymTicket) {
+      const won = outcome === BattleOutcome.WON;
+      const minBattleMs = (this.eventConfig.gymMinBattleSec ?? 45) * 1000;
+      const sendAfterMs = finishedGymTicket.issuedAt + minBattleMs;
+      this.gymSync.recordResult(
+        finishedGymTicket.ticketId,
+        finishedGymTicket.gymId,
+        finishedGymTicket.badgeId,
+        won,
+        this.getServerNow(),
+        sendAfterMs
+      );
+      if (won) {
+        const online = this.gymOnlineChecker ? this.gymOnlineChecker() : false;
+        msg = online
+          ? 'Victory! Confirming your badge with the server...'
+          : 'Victory saved! Will submit when back online.';
+      } else {
+        this.store.healParty(true);
+        gymLossHint = getGymLossHint(finishedGymTicket.gymId);
+        msg = 'Defeat! Your team has been healed for free.';
+      }
+    } else if (outcome === BattleOutcome.WON) {
+      let extraMsg = '';
       if (this.wasmIsTrainerBattle && this.activeTrainerId) {
         this.store.markTrainerDefeated(this.activeTrainerId);
       }
-      if (this.wasmIsTrainerBattle && this.activeTrainerRewardMoney > 0) {
-        this.store.addMoney(this.activeTrainerRewardMoney);
-        badgeMsg += ` +$${this.activeTrainerRewardMoney}`;
-      }
       if (this.wasmIsTrainerBattle && this.activeTrainerBadgeId && this.store.earnBadge(this.activeTrainerBadgeId)) {
         const b = this.badges.find((x) => x.id === this.activeTrainerBadgeId);
-        if (b) badgeMsg += ` Earned the ${b.name}!`;
+        if (b) extraMsg += ` Earned the ${b.name}!`;
       }
-      msg = `Victory!${badgeMsg}`;
+      if (prog.benchAwards.length > 0) {
+        const benchText = prog.benchAwards.map((a) => `${a.name} +${a.expGain} EXP`).join(', ');
+        extraMsg += ` Bench: ${benchText}.`;
+      }
+      for (const evo of prog.evolutions) {
+        extraMsg += ` ${evo.from} evolved into ${evo.to}!`;
+      }
+      msg = `Victory!${extraMsg}`;
     } else if (outcome === BattleOutcome.CAUGHT) {
       msg = 'Gotcha! Caught a wild POKéMON!';
     } else if (outcome === BattleOutcome.RAN || outcome === BattleOutcome.PLAYER_TELEPORTED) {
       msg = 'Got away safely!';
     } else if (outcome === BattleOutcome.LOST) {
-      this.store.healParty(false);
+      this.store.healParty(true);
       msg = 'You scurried back to heal your team...';
     }
+
+    if (wasGymBattle) {
+      this.store.healParty(true);
+    }
+
     this.wasmStage?.unmount();
     this.wasmStage = null;
     this.sound.wasmAudio.resumeAfterBattle();
@@ -1358,23 +1741,70 @@ export class GameHud {
     this.wasmIsTrainerBattle = false;
     this.activeTrainerBadgeId = null;
     this.activeTrainerId = null;
-    this.activeTrainerRewardMoney = 0;
+    this.activeTrainerIsGym = false;
+    this.activeGymTicket = null;
+    this.preBattleSnapshots = [];
     this.closeModal();
     this.battleOverlay.classList.remove('visible');
     this.callbacks.onBattleStateChanged(false);
-    this.saveProgress();
+    this.commitSave();
+    this.saveSync.setInBattle(false);
+    this.callbacks.onInventoryChanged?.();
     this.callbacks.onToast(msg, 2800);
+
+    if (finishedGymTicket) {
+      this.flushPendingGymResults();
+      if (gymLossHint) {
+        this.activeGymLossView = {
+          hint: gymLossHint,
+          cooldownUntilMs: this.getServerNow() + (this.eventConfig.gymLossCooldownSec ?? 300) * 1000,
+        };
+        this.activeModal = 'gym-loss';
+        this.modalOverlay.classList.add('visible');
+        this.renderModal();
+        return;
+      }
+    }
+
+    if (caughtToBox) {
+      this.openBoxSwap(this.store.pcBox.length - 1);
+      return;
+    }
+
+    if (prog.pendingMoves.length > 0) {
+      this.pendingMoveLearns = [...this.pendingMoveLearns, ...prog.pendingMoves];
+      this.advancePendingMoveLearn();
+    }
   }
 
-  public startWildEncounter(forcedSpecies?: string, forcedLevel?: number, terrain = 'grass'): void {
+  public startWildEncounter(
+    forcedSpecies?: string,
+    forcedLevel?: number,
+    terrain = 'grass',
+    forcedMoves?: number[]
+  ): void {
     if (this.isBattleActive) return;
-    const rolled = forcedSpecies ? null : this.engine.rollWildEncounter();
+    const zone = findZoneForTile(this.lastPlayerRow, this.lastPlayerCol);
+    const rolled = forcedSpecies
+      ? null
+      : rollZoneEncounter(
+          this.engine.db,
+          zone,
+          this.getHighestPartyLevel(),
+          this.getCurrentLevelCap(),
+          this.engine.rng,
+          this.eventConfig.wildLevelMin ?? 3
+        );
     const targetSpecies = forcedSpecies ?? rolled?.species ?? 'pidgey';
     const targetLevel = forcedLevel ?? rolled?.level ?? 5;
+    const targetMoves = forcedMoves ?? rolled?.moves ?? [];
     const enemySpeciesId = resolveSpeciesId(this.engine.db, targetSpecies);
     this.activeTrainerBadgeId = null;
-    this.encounterTracker.applyBattleImmunity(20, this.store.activeLead);
+    this.activeTrainerIsGym = false;
+    this.callbacks.onEncounterOfferChanged?.(null);
+    this.snapshotPreBattleMons();
     this.wasmLoading = true;
+    this.saveSync.setInBattle(true);
     this.sound.unlock();
     this.sound.playEncounterStart();
     this.callbacks.onBattleStateChanged(true);
@@ -1385,8 +1815,11 @@ export class GameHud {
         this.battleOverlay.classList.add('visible');
         this.battleOverlay.innerHTML = '';
         this.wasmLoading = false;
+        wasm.setXpMultiplier(this.eventConfig.xpMultiplier);
+        wasm.setLevelCap(this.getCurrentLevelCap());
+        wasm.setCustomEnemy(false);
         wasm.syncStateToWasm(this.store.state, this.engine.db);
-        wasm.setEnemyMon(0, enemySpeciesId, targetLevel, rolled ? rolled.moves.map((m) => m.moveId) : []);
+        wasm.setEnemyMon(0, enemySpeciesId, targetLevel, targetMoves);
         wasm.startWildBattle(terrain);
         this.launchWasmStage(wasm, false);
       })
@@ -1399,25 +1832,50 @@ export class GameHud {
         this.battleOverlay.querySelector('#fr-wasm-fail-close')?.addEventListener('click', () => {
           this.battleOverlay.classList.remove('visible');
           this.battleOverlay.innerHTML = '';
+          this.saveSync.setInBattle(false);
           this.callbacks.onBattleStateChanged(false);
         });
       });
   }
 
-  public startTrainerBattle(
-    trainerSlug: string,
-    terrain = 'building',
-    badgeId?: string,
-    npcId?: string,
-    rewardMoney = 240
-  ): void {
+  private showBattleLaunchError(title: string, detail: string): void {
+    this.battleOverlay.classList.add('visible');
+    this.wasmLoading = false;
+    this.activeTrainerBadgeId = null;
+    this.activeTrainerId = null;
+    this.activeTrainerIsGym = false;
+    this.activeGymTicket = null;
+    this.preBattleSnapshots = [];
+    this.battleOverlay.innerHTML = `<div style="position:fixed;inset:0;display:flex;flex-direction:column;gap:12px;align-items:center;justify-content:center;background:#000;color:#f8f8f8;font:16px/1.4 monospace;z-index:60;padding:24px;text-align:center;"><div>${title}</div><div style="font-size:12px;opacity:.85;max-width:720px;white-space:pre-wrap;">${detail}</div><button id="fr-wasm-fail-close" style="padding:10px 16px;font:inherit;">Close</button></div>`;
+    this.battleOverlay.querySelector('#fr-wasm-fail-close')?.addEventListener('click', () => {
+      this.battleOverlay.classList.remove('visible');
+      this.battleOverlay.innerHTML = '';
+      this.saveSync.setInBattle(false);
+      this.callbacks.onBattleStateChanged(false);
+    });
+  }
+
+  public startGymBattle(ticket: ActiveGymTicket): void {
     if (this.isBattleActive) return;
-    const trainerId = resolveTrainerId(trainerSlug, this.engine.db);
-    this.activeTrainerBadgeId = badgeId ?? null;
-    this.activeTrainerId = npcId ?? null;
-    this.activeTrainerRewardMoney = rewardMoney;
-    this.encounterTracker.applyBattleImmunity(20, this.store.activeLead);
+    const trainerId = resolveTrainerId(ticket.trainerSlug, this.engine.db);
+    if (trainerId === null) {
+      this.gymSync.clearActiveTicketWithoutResult();
+      this.showBattleLaunchError(
+        'Gym battle failed to start (no cooldown applied).',
+        `Unknown trainer '${ticket.trainerSlug}'.`
+      );
+      return;
+    }
+    this.activeGymTicket = ticket;
+    this.gymSync.setActiveTicket(ticket);
+    this.activeTrainerBadgeId = ticket.badgeId;
+    this.activeTrainerId = null;
+    this.activeTrainerIsGym = true;
+    // Spec 06: free full heal before every gym battle.
+    this.store.healParty(true);
+    this.snapshotPreBattleMons();
     this.wasmLoading = true;
+    this.saveSync.setInBattle(true);
     this.sound.unlock();
     this.sound.playEncounterStart();
     this.callbacks.onBattleStateChanged(true);
@@ -1428,51 +1886,72 @@ export class GameHud {
         this.battleOverlay.classList.add('visible');
         this.battleOverlay.innerHTML = '';
         this.wasmLoading = false;
+        wasm.reset();
+        wasm.setXpMultiplier(this.eventConfig.xpMultiplier);
+        wasm.setLevelCap(this.getCurrentLevelCap());
         wasm.syncStateToWasm(this.store.state, this.engine.db);
-        if (trainerId !== null) {
-          wasm.startTrainerBattle(trainerId, terrain);
-          this.launchWasmStage(wasm, true);
-        } else {
-          const fallbackTrainer = this.engine.db.trainers?.[trainerSlug];
-          const first = fallbackTrainer?.party?.[0];
-          const spId = first ? resolveSpeciesId(this.engine.db, first.species) : 25;
-          wasm.setEnemyMon(0, spId, first?.level ?? 12, first?.moves ?? []);
-          wasm.startWildBattle(terrain);
-          this.launchWasmStage(wasm, false);
-        }
+        wasm.setCustomEnemy(true);
+        ticket.team.forEach((m, slot) => {
+          wasm.setEnemyMon(slot, m.speciesId, m.level, m.moves);
+        });
+        wasm.startTrainerBattle(trainerId, 'building');
+        this.launchWasmStage(wasm, true);
       })
-      .catch(() => {
-        this.wasmLoading = false;
-        const started = this.store.beginTrainerBattle(trainerSlug, terrain);
-        if (!started) {
-          this.startWildEncounter('pikachu', 12, terrain);
-          return;
-        }
-        this.beginBattlePresentation(started.enemy, started.events ?? [], terrain);
+      .catch((err) => {
+        console.error('[PokeGrid] FireRed WASM gym battle failed to load/start', err);
+        this.gymSync.clearActiveTicketWithoutResult();
+        const msg = err instanceof Error ? err.message : String(err);
+        this.showBattleLaunchError('Gym battle failed to start (no cooldown applied).', msg);
       });
   }
 
-  private beginBattlePresentation(enemy: MonInstance, events: BattleVisualEvent[], terrain: string): void {
-    this.closeModal();
-    this.closeDialogue();
-    this.selectedMoveIdx = 0;
-
-    const lead = this.store.activeLead;
-    const owned =
-      this.store.pokedexCaught.includes(enemy.species) ||
-      this.party.some((m) => m.species === enemy.species);
-
-    this.battleOverlay.classList.add('visible');
+  public startTrainerBattle(
+    trainerSlug: string,
+    terrain = 'building',
+    badgeId?: string,
+    npcId?: string
+  ): void {
+    if (this.isBattleActive) return;
+    const trainerId = resolveTrainerId(trainerSlug, this.engine.db);
+    if (trainerId === null) {
+      this.showBattleLaunchError(
+        'Trainer battle failed to start (no cooldown applied).',
+        `Unknown trainer '${trainerSlug}'.`
+      );
+      return;
+    }
+    this.activeTrainerBadgeId = badgeId ?? null;
+    this.activeTrainerId = npcId ?? null;
+    this.activeTrainerIsGym = Boolean(badgeId);
+    if (this.activeTrainerIsGym) {
+      // Spec 06: free full heal before every gym battle.
+      this.store.healParty(true);
+    }
+    this.snapshotPreBattleMons();
+    this.wasmLoading = true;
+    this.saveSync.setInBattle(true);
+    this.sound.unlock();
+    this.sound.playEncounterStart();
     this.callbacks.onBattleStateChanged(true);
-    this.battleRenderer.mountStage(
-      enemy,
-      lead,
-      owned,
-      terrain,
-      this.trainerProfile.gender,
-      this.battleMessage
-    );
-    void this.playAndUnlock(events);
+    const transitionDone = this.playEncounterTransition();
+
+    void Promise.all([this.getWasmEngine(), transitionDone])
+      .then(([wasm]) => {
+        this.battleOverlay.classList.add('visible');
+        this.battleOverlay.innerHTML = '';
+        this.wasmLoading = false;
+        wasm.setXpMultiplier(this.eventConfig.xpMultiplier);
+        wasm.setLevelCap(this.getCurrentLevelCap());
+        wasm.setCustomEnemy(false);
+        wasm.syncStateToWasm(this.store.state, this.engine.db);
+        wasm.startTrainerBattle(trainerId, terrain);
+        this.launchWasmStage(wasm, true);
+      })
+      .catch((err) => {
+        console.error('[PokeGrid] FireRed WASM trainer battle failed to load/start', err);
+        const msg = err instanceof Error ? err.message : String(err);
+        this.showBattleLaunchError('Trainer battle failed to start (no cooldown applied).', msg);
+      });
   }
 
   private async playAndUnlock(events: BattleVisualEvent[]): Promise<void> {
@@ -1521,6 +2000,7 @@ export class GameHud {
 
   private async runBattleTurn(action: Parameters<GameStore['executeBattleTurn']>[0]): Promise<void> {
     if (this.isAnimatingBattle || !this.store.battle) return;
+    const prevBoxLen = this.store.pcBox.length;
     const res = this.store.executeBattleTurn(action);
     if (res.status === 'rejected') {
       this.callbacks.onToast(res.message, 2000);
@@ -1541,20 +2021,42 @@ export class GameHud {
         const b = this.badges.find((x) => x.id === this.activeTrainerBadgeId);
         if (b) badgeMsg = ` Earned the ${b.name}!`;
       }
-      this.saveProgress();
+      if (this.activeTrainerIsGym) {
+        this.store.healParty(true);
+      }
+      const unlearned = this.preBattleSnapshots.flatMap((snap, slot) => {
+        const mon = this.store.party[slot];
+        return mon ? collectUnlearnedLevelMoves(this.engine.db, mon, snap.level, mon.level, slot) : [];
+      });
+      this.activeTrainerBadgeId = null;
+      this.activeTrainerIsGym = false;
+      this.preBattleSnapshots = [];
+      this.commitSave();
       this.endBattle(`${res.message}${badgeMsg}`);
+      if (unlearned.length > 0) {
+        this.pendingMoveLearns = [...this.pendingMoveLearns, ...unlearned];
+        this.advancePendingMoveLearn();
+      }
       return;
     }
 
     if (res.status === 'caught' || res.status === 'escaped') {
-      this.saveProgress();
+      const caughtToBox = res.status === 'caught' && this.store.pcBox.length > prevBoxLen;
+      this.commitSave();
+      this.callbacks.onInventoryChanged?.();
       this.endBattle(res.message);
+      if (caughtToBox) {
+        this.openBoxSwap(this.store.pcBox.length - 1);
+      }
       return;
     }
 
     if (res.status === 'whiteout') {
-      this.store.healParty(false);
-      this.saveProgress();
+      this.store.healParty(true);
+      this.activeTrainerBadgeId = null;
+      this.activeTrainerIsGym = false;
+      this.preBattleSnapshots = [];
+      this.commitSave();
       this.endBattle(res.message);
       return;
     }
@@ -1569,7 +2071,6 @@ export class GameHud {
     this.battleRenderer.syncMonReadout('player', lead);
     this.battleRenderer.syncMonReadout('enemy', this.store.battle.enemy);
     this.battleRenderer.updateBottomPanel('root', `What will ${lead.name} do?`, lead.moves, lead.name, this.selectedMoveIdx);
-    this.saveProgress();
   }
 
   private endBattle(msg?: string): void {
@@ -1581,6 +2082,7 @@ export class GameHud {
     this.store.endBattle();
     this.closeModal();
     this.battleOverlay.classList.remove('visible');
+    this.saveSync.setInBattle(false);
     this.callbacks.onBattleStateChanged(false);
     if (msg) this.callbacks.onToast(msg, 2800);
   }

@@ -1,0 +1,94 @@
+{
+  "default": {
+    "id": "default",
+    "name": "Campus Grounds",
+    "entries": [
+      { "species": "pidgey", "weight": 20, "minOffset": 2, "maxOffset": 4 },
+      { "species": "rattata", "weight": 20, "minOffset": 2, "maxOffset": 4 },
+      { "species": "bellsprout", "weight": 18, "minOffset": 2, "maxOffset": 4 },
+      { "species": "oddish", "weight": 18, "minOffset": 2, "maxOffset": 4 },
+      { "species": "pikachu", "weight": 12, "minOffset": 2, "maxOffset": 4 },
+      { "species": "diglett", "weight": 12, "minOffset": 2, "maxOffset": 4 }
+    ]
+  },
+  "zones": [
+    {
+      "id": "meadow_west",
+      "name": "West Meadow",
+      "rect": { "row0": 80, "col0": 0, "row1": 119, "col1": 49 },
+      "entries": [
+        { "species": "bellsprout", "weight": 22, "minOffset": 2, "maxOffset": 4 },
+        { "species": "oddish", "weight": 22, "minOffset": 2, "maxOffset": 4 },
+        { "species": "poliwag", "weight": 18, "minOffset": 2, "maxOffset": 4 },
+        { "species": "psyduck", "weight": 14, "minOffset": 2, "maxOffset": 4 },
+        { "species": "mankey", "weight": 12, "minOffset": 2, "maxOffset": 4 },
+        { "species": "pikachu", "weight": 12, "minOffset": 2, "maxOffset": 4 }
+      ]
+    },
+    {
+      "id": "meadow_east",
+      "name": "East Meadow",
+      "rect": { "row0": 80, "col0": 50, "row1": 119, "col1": 109 },
+      "entries": [
+        { "species": "pikachu", "weight": 18, "minOffset": 2, "maxOffset": 4 },
+        { "species": "magnemite", "weight": 18, "minOffset": 2, "maxOffset": 4 },
+        { "species": "diglett", "weight": 20, "minOffset": 2, "maxOffset": 4 },
+        { "species": "sandshrew", "weight": 18, "minOffset": 2, "maxOffset": 4 },
+        { "species": "geodude", "weight": 14, "minOffset": 2, "maxOffset": 4 },
+        { "species": "oddish", "weight": 12, "minOffset": 2, "maxOffset": 4 }
+      ]
+    },
+    {
+      "id": "north_grove",
+      "name": "North Grove",
+      "rect": { "row0": 0, "col0": 0, "row1": 79, "col1": 109 },
+      "entries": [
+        { "species": "pidgey", "weight": 22, "minOffset": 2, "maxOffset": 4 },
+        { "species": "spearow", "weight": 20, "minOffset": 2, "maxOffset": 4 },
+        { "species": "growlithe", "weight": 16, "minOffset": 2, "maxOffset": 4 },
+        { "species": "vulpix", "weight": 16, "minOffset": 2, "maxOffset": 4 },
+        { "species": "zubat", "weight": 14, "minOffset": 2, "maxOffset": 4 },
+        { "species": "caterpie", "weight": 12, "minOffset": 2, "maxOffset": 4 }
+      ]
+    },
+    {
+      "id": "east_quad",
+      "name": "East Quad",
+      "rect": { "row0": 0, "col0": 110, "row1": 99, "col1": 199 },
+      "entries": [
+        { "species": "abra", "weight": 18, "minOffset": 2, "maxOffset": 4 },
+        { "species": "drowzee", "weight": 20, "minOffset": 2, "maxOffset": 4 },
+        { "species": "diglett", "weight": 18, "minOffset": 2, "maxOffset": 4 },
+        { "species": "sandshrew", "weight": 18, "minOffset": 2, "maxOffset": 4 },
+        { "species": "rattata", "weight": 14, "minOffset": 2, "maxOffset": 4 },
+        { "species": "weedle", "weight": 12, "minOffset": 2, "maxOffset": 4 }
+      ]
+    },
+    {
+      "id": "south_lawn",
+      "name": "South Lawn",
+      "rect": { "row0": 120, "col0": 0, "row1": 199, "col1": 109 },
+      "entries": [
+        { "species": "rattata", "weight": 22, "minOffset": 2, "maxOffset": 4 },
+        { "species": "caterpie", "weight": 18, "minOffset": 2, "maxOffset": 4 },
+        { "species": "weedle", "weight": 18, "minOffset": 2, "maxOffset": 4 },
+        { "species": "gastly", "weight": 14, "minOffset": 2, "maxOffset": 4 },
+        { "species": "mankey", "weight": 14, "minOffset": 2, "maxOffset": 4 },
+        { "species": "pidgey", "weight": 14, "minOffset": 2, "maxOffset": 4 }
+      ]
+    },
+    {
+      "id": "southeast_grounds",
+      "name": "Southeast Grounds",
+      "polygon": [[100, 110], [100, 199], [199, 199], [199, 110]],
+      "entries": [
+        { "species": "poliwag", "weight": 18, "minOffset": 2, "maxOffset": 4 },
+        { "species": "psyduck", "weight": 16, "minOffset": 2, "maxOffset": 4 },
+        { "species": "growlithe", "weight": 16, "minOffset": 2, "maxOffset": 4 },
+        { "species": "gastly", "weight": 16, "minOffset": 2, "maxOffset": 4 },
+        { "species": "magnemite", "weight": 16, "minOffset": 2, "maxOffset": 4 },
+        { "species": "bellsprout", "weight": 18, "minOffset": 2, "maxOffset": 4 }
+      ]
+    }
+  ]
+}

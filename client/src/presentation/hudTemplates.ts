@@ -7,6 +7,7 @@ import type { MonInstance, MonMoveSlot, SpeciesRecord } from '../data/fireredTyp
 import type { BadgeInfo } from '../core/gameState.ts';
 import type { BagEntry, BagPocket } from '../core/inventory.ts';
 import type { TrainerProfile } from '../trainerProfile.ts';
+import type { GymLossHint } from '../../../shared/protocol.ts';
 import {
   battleHpBarClass,
   genderIcon,
@@ -457,6 +458,104 @@ export function martModalHtml(view: MartModalView): string {
   `;
 }
 
+export interface MoveLearnModalView {
+  mon: MonInstance;
+  newMove: {
+    moveId: number;
+    name: string;
+    typeName: string;
+    power: number;
+    accuracy: number;
+    pp: number;
+    description: string;
+  };
+}
+
+export function moveLearnModalHtml(view: MoveLearnModalView): string {
+  const { mon, newMove } = view;
+  const hasRoom = mon.moves.length < 4;
+  const pwrText = newMove.power > 1 ? String(newMove.power) : '---';
+  const accText = newMove.accuracy > 0 ? String(newMove.accuracy) : '---';
+  const slotButtons = hasRoom
+    ? `<button class="fr-cmd-btn primary" id="fr-learn-add">LEARN ${newMove.name}</button>`
+    : mon.moves
+        .map(
+          (mv, idx) => `
+          <button class="fr-bag-row" data-replace-move="${idx}">
+            <span class="fr-bag-row-left">
+              <span>${mv.name}</span>
+              <span class="fr-sum-move-type">${mv.typeName}</span>
+            </span>
+            <span class="fr-bag-qty">PP ${mv.pp}/${mv.maxPp}</span>
+          </button>
+        `
+        )
+        .join('');
+
+  return `
+    <div class="fr-party-screen">
+      <div class="fr-party-header">
+        <span>${mon.name} (Lv${mon.level}) · NEW MOVE</span>
+      </div>
+      <div class="fr-sum-move-detail" style="margin:8px 0;">
+        <div class="fr-sum-row">
+          <strong>${newMove.name} (${newMove.typeName})</strong>
+          <span>PP ${newMove.pp}</span>
+        </div>
+        <div class="fr-sum-row">
+          <span>POWER: <strong>${pwrText}</strong></span>
+          <span>ACCURACY: <strong>${accText}</strong></span>
+        </div>
+        <p>${newMove.description || 'Teach this move?'}</p>
+      </div>
+      <div class="fr-party-prompt">
+        ${
+          hasRoom
+            ? `Teach ${newMove.name} to ${mon.name}?`
+            : `${mon.name} already knows 4 moves. Pick one to replace with ${newMove.name}:`
+        }
+      </div>
+      <div class="fr-mart-list" style="margin-top:8px;">
+        ${slotButtons}
+      </div>
+      <div class="fr-party-footer">
+        <button class="fr-party-cancel" id="fr-learn-skip">SKIP ${newMove.name}</button>
+      </div>
+    </div>
+  `;
+}
+
+export interface BoxSwapModalView {
+  party: MonInstance[];
+  newMon: MonInstance;
+}
+
+export function boxSwapModalHtml(view: BoxSwapModalView): string {
+  return `
+    <div class="fr-party-screen">
+      <div class="fr-party-header">
+        <span>BOX SWAP · ${view.newMon.name} (Lv${view.newMon.level})</span>
+      </div>
+      <div class="fr-party-prompt">Party is full! ${view.newMon.name} was sent to Box 1. Tap a party member to swap it in:</div>
+      <div class="fr-party-list v2">
+        ${view.party
+          .map(
+            (m, i) => `
+          <button class="fr-bag-row" data-swap-party="${i}">
+            <span class="fr-bag-row-left"><img src="/assets/ui/pokemon/${m.species}_icon.png" alt="" /><span>${m.name} Lv${m.level}</span></span>
+            <span class="fr-bag-qty">${m.hp}/${m.maxHp}</span>
+          </button>
+        `
+          )
+          .join('')}
+      </div>
+      <div class="fr-party-footer">
+        <button class="fr-party-cancel" id="fr-box-swap-keep">KEEP IN BOX</button>
+      </div>
+    </div>
+  `;
+}
+
 export interface PcBoxModalView {
   party: MonInstance[];
   box: MonInstance[];
@@ -499,6 +598,90 @@ export function pcBoxModalHtml(view: PcBoxModalView): string {
                   )
                   .join('')
           }
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+export interface GymEntryModalView {
+  gymName: string;
+  status: 'ready' | 'earned' | 'cooldown' | 'offline';
+  message: string;
+  isOnline: boolean;
+  cooldownSec: number;
+  scanning?: boolean;
+}
+
+export function gymEntryModalHtml(view: GymEntryModalView): string {
+  const showEntryForm = view.status === 'ready' && view.isOnline;
+  return `
+    <div class="fr-party-screen pg-gym-entry">
+      <div class="fr-party-header">
+        <span>${view.gymName}</span>
+        <button class="fr-pill-btn-mini" id="fr-modal-close">CLOSE [B]</button>
+      </div>
+      <div class="pg-gym-body">
+        <p class="pg-gym-status" id="pg-gym-status">${view.message}</p>
+        ${
+          view.status === 'cooldown'
+            ? `<div class="pg-gym-badge-note">Cooldown remaining: ${view.cooldownSec}s</div>`
+            : view.status === 'earned'
+              ? `<div class="pg-gym-badge-note earned">Badge already earned!</div>`
+              : !view.isOnline
+                ? `<div class="pg-gym-badge-note">Reconnect to enter this gym.</div>`
+                : ''
+        }
+        ${
+          showEntryForm
+            ? `
+          <div class="pg-gym-qr-wrap" id="pg-gym-qr-wrap" style="display:${view.scanning ? 'flex' : 'none'};">
+            <video id="pg-gym-qr-video" playsinline muted class="pg-gym-qr-video"></video>
+            <button type="button" class="fr-cmd-btn" id="pg-gym-qr-stop">STOP CAMERA</button>
+          </div>
+          <div class="pg-gym-actions-row">
+            <button type="button" class="fr-cmd-btn primary" id="pg-gym-scan-qr">SCAN QR</button>
+          </div>
+          <form class="pg-gym-code-form" id="pg-gym-code-form" autocomplete="off">
+            <label class="pg-join-label" for="pg-gym-code-input">OR TYPE PRINTED GYM CODE</label>
+            <input id="pg-gym-code-input" class="pg-join-input pg-join-code" type="text" maxlength="12" placeholder="K7QMPD" required />
+            <button type="submit" class="pg-join-submit" id="pg-gym-submit">ENTER GYM</button>
+          </form>
+        `
+            : ''
+        }
+        <div class="pg-join-error" id="pg-gym-error" role="alert"></div>
+      </div>
+    </div>
+  `;
+}
+
+export interface GymLossModalView {
+  hint: GymLossHint;
+  cooldownSec: number;
+}
+
+export function gymLossModalHtml(view: GymLossModalView): string {
+  const examples = view.hint.examples.length > 0 ? ` (${view.hint.examples.join(', ')})` : '';
+  const mins = Math.floor(view.cooldownSec / 60);
+  const secs = view.cooldownSec % 60;
+  const cdLabel = view.cooldownSec > 0 ? `${mins}:${String(secs).padStart(2, '0')}` : 'none';
+  return `
+    <div class="fr-party-screen pg-gym-loss">
+      <div class="fr-party-header">
+        <span>${view.hint.name} — DEFEAT</span>
+        <button class="fr-pill-btn-mini" id="fr-modal-close">CLOSE [B]</button>
+      </div>
+      <div class="pg-gym-body">
+        <div class="pg-gym-hint-card">
+          <div class="pg-gym-hint-row"><span>GYM TYPE</span><strong>${view.hint.type}</strong></div>
+          <div class="pg-gym-hint-row"><span>BEATEN BY</span><strong>${view.hint.counteredBy}</strong></div>
+          <div class="pg-gym-hint-row"><span>FIND THEM IN</span><strong>${view.hint.zoneName}${examples}</strong></div>
+          <div class="pg-gym-hint-row"><span>COOLDOWN</span><strong id="pg-gym-loss-cd">${cdLabel}</strong></div>
+        </div>
+        <p class="pg-gym-status">Your team has been healed for free. Train up in ${view.hint.zoneName} and try again!</p>
+        <div class="pg-gym-actions-row">
+          <button type="button" class="fr-cmd-btn primary" id="pg-gym-loss-ok">GOT IT</button>
         </div>
       </div>
     </div>

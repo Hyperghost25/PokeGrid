@@ -8,11 +8,10 @@ import { IntroScreen } from './introScreen';
 import { OnboardingScreen, type OnboardingMode } from './onboardingScreen';
 import { PlayerController } from './player';
 import { SpriteBaker } from './spriteBaker';
-import { MultiplayerClient, type RemotePlayerState } from './net/mpClient';
+import { MultiplayerClient, detectInAppBrowser, joinWithCode, loadAuth, type RemotePlayerState } from './net/mpClient';
 import { loadAllAssetTextures } from './textures';
-import { loadTrainerProfile, type TrainerProfile } from './trainerProfile';
+import { loadTrainerProfile, saveTrainerProfile, type TrainerProfile } from './trainerProfile';
 import {
-  SEM_TALL_GRASS,
   type BuildingSpec,
   type Direction,
   type NpcSpec,
@@ -32,6 +31,11 @@ import {
   spawnCampusNpcs,
   tileKey,
 } from './core/overworld';
+import {
+  computeBearingToNearestCentre,
+  getTotalCatchBalls,
+  isOnOrAdjacentToGrass,
+} from './core/encounters';
 import { buildWorldScene } from './worldBuilder';
 
 async function bootstrap(): Promise<void> {
@@ -114,6 +118,7 @@ async function bootstrap(): Promise<void> {
         <button id="btn-gps" class="btn">GPS: Off</button>
         <button id="btn-gyro" class="btn">Gyro: Off</button>
         <button id="btn-tools-toggle" class="btn">${isCompactViewport ? '⚙ Tools ▾' : '⚙ Tools ▴'}</button>
+        <span id="mp-status-badge" class="mp-status-badge offline" aria-live="polite">Offline</span>
         <span id="zone-pill" style="display:none;">Street</span>
         <span id="coords-line" style="display:none;">Grid (0, 0)</span>
       </div>
@@ -133,8 +138,17 @@ async function bootstrap(): Promise<void> {
 
   const encounterBanner = document.createElement('button');
   encounterBanner.className = 'encounter-banner';
-  encounterBanner.textContent = 'Tall Grass · Tap to Encounter!';
+  encounterBanner.textContent = 'Something is here!';
   app.appendChild(encounterBanner);
+
+  const zeroBallsBanner = document.createElement('div');
+  zeroBallsBanner.id = 'pg-zero-balls-banner';
+  zeroBallsBanner.className = 'pg-zero-balls-banner';
+  zeroBallsBanner.setAttribute('role', 'status');
+  zeroBallsBanner.innerHTML = `<span class="pg-centre-arrow" aria-hidden="true">↑</span><span id="pg-zero-balls-text">Refill at a centre</span>`;
+  app.appendChild(zeroBallsBanner);
+  const zeroBallsArrowEl = zeroBallsBanner.querySelector<HTMLElement>('.pg-centre-arrow')!;
+  const zeroBallsTextEl = zeroBallsBanner.querySelector<HTMLElement>('#pg-zero-balls-text')!;
 
   const toast = document.createElement('div');
   toast.className = 'toast';
@@ -161,6 +175,7 @@ async function bootstrap(): Promise<void> {
 
   const zonePill = document.getElementById('zone-pill')!;
   const coordsLine = document.getElementById('coords-line')!;
+  const mpStatusBadge = document.getElementById('mp-status-badge')!;
   const btnToolsToggle = document.getElementById('btn-tools-toggle')!;
   const toolsDrawer = document.getElementById('tools-drawer')!;
   const btnView = document.getElementById('btn-view')!;
@@ -182,14 +197,71 @@ async function bootstrap(): Promise<void> {
     toastTimer = window.setTimeout(() => toast.classList.remove('visible'), durationMs);
   };
 
+  const inAppLabel = detectInAppBrowser(navigator.userAgent);
+  const renderInAppWarning = (container: HTMLElement, dismissible: boolean) => {
+    const banner = document.createElement('div');
+    banner.id = dismissible ? 'inapp-browser-warning' : 'inapp-browser-warning-join';
+    banner.className = 'pg-inapp-warning';
+    banner.setAttribute('role', 'alert');
+    const text = document.createElement('span');
+    text.textContent = `Opened inside ${inAppLabel}: your saved progress may vanish. Open this link in Chrome or Safari.`;
+    banner.appendChild(text);
+    if (dismissible) {
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'pg-inapp-close';
+      closeBtn.textContent = '×';
+      closeBtn.setAttribute('aria-label', 'Dismiss warning');
+      closeBtn.addEventListener('click', () => banner.remove());
+      banner.appendChild(closeBtn);
+    }
+    container.appendChild(banner);
+  };
+  if (inAppLabel) {
+    renderInAppWarning(app, true);
+  }
+
   let activeProfile: TrainerProfile = loadTrainerProfile();
   const baker = new SpriteBaker(rawImages.playerSheet);
   let bakedAssets = baker.bakeCharacterAssets(activeProfile);
   player.setCustomSheetCanvas(bakedAssets.bakedWalkCanvas);
 
+  let activeIntro: IntroScreen | null = null;
   let activeOnboarding: OnboardingScreen | null = null;
+  let joinOverlayEl: HTMLElement | null = null;
+  let pendingIntroOrOnboard: (() => void) | null = null;
+
+  const isBlockingOverlayOpen = () =>
+    gameHud.isOverlayOpen() || Boolean(joinOverlayEl || activeIntro || activeOnboarding);
+
+  const clearQueuedMovement = () => {
+    heldDirs.length = 0;
+    queuedDir = null;
+    autoPath = [];
+  };
+
+  const startIntroOrOnboard = () => {
+    if (window.location.hash.includes('admin')) return;
+    const forceOnboard = window.location.search.includes('onboard=1');
+    const shouldOnboard = !activeProfile.hasCompletedOnboarding || forceOnboard;
+    if (!window.location.search.includes('nointro')) {
+      clearQueuedMovement();
+      activeIntro = new IntroScreen(app, engine, () => {
+        activeIntro = null;
+        if (shouldOnboard) {
+          openOnboarding('onboarding');
+        } else {
+          showToast(`Welcome back, ${activeProfile.name}!`, 1800);
+        }
+      });
+    } else if (shouldOnboard) {
+      openOnboarding('onboarding');
+    }
+  };
+
   const openOnboarding = (mode: OnboardingMode) => {
     if (activeOnboarding) return;
+    clearQueuedMovement();
     activeOnboarding = new OnboardingScreen(app, engine, baker, activeProfile, mode, {
       onLiveAppearanceChange: (draft, baked) => {
         bakedAssets = baked;
@@ -219,17 +291,53 @@ async function bootstrap(): Promise<void> {
     });
   };
 
+  let inBattleOverlay = false;
+  const updateZeroBallsBanner = () => {
+    const totalBalls = getTotalCatchBalls(gameHud.bag);
+    if (totalBalls > 0 || inBattleOverlay) {
+      zeroBallsBanner.classList.remove('visible');
+      return;
+    }
+    const bearing = computeBearingToNearestCentre(
+      player.row,
+      player.col,
+      world.buildings,
+      world.gps.metersPerTile,
+      currentCamYawRad
+    );
+    if (bearing) {
+      zeroBallsArrowEl.style.transform = `rotate(${Math.round(bearing.angleDeg)}deg)`;
+      zeroBallsTextEl.textContent = `Refill at a centre (${bearing.distM}m)`;
+    } else {
+      zeroBallsArrowEl.style.transform = 'rotate(0deg)';
+      zeroBallsTextEl.textContent = 'Refill at a centre';
+    }
+    zeroBallsBanner.classList.add('visible');
+  };
+
   const gameHud = new GameHud(app, engine, {
     onToast: showToast,
     onBattleStateChanged: (inBattle) => {
+      inBattleOverlay = inBattle;
       if (inBattle) {
         heldDirs.length = 0;
         queuedDir = null;
         autoPath = [];
+        encounterBanner.classList.remove('visible', 'alert');
       }
       dpad.style.display = inBattle ? 'none' : 'grid';
       if (inBattle) actionBtn.classList.remove('visible');
+      updateZeroBallsBanner();
     },
+    onEncounterOfferChanged: (offer) => {
+      if (offer && !inBattleOverlay) {
+        encounterBanner.textContent = 'Something is here!';
+        encounterBanner.classList.add('visible', 'alert');
+      } else {
+        encounterBanner.classList.remove('visible', 'alert');
+      }
+    },
+    onInventoryChanged: () => updateZeroBallsBanner(),
     onOpenCustomizer: () => openOnboarding('customize'),
   });
   gameHud.setTrainerProfile(activeProfile, bakedAssets, activeProfile.hasCompletedOnboarding);
@@ -240,23 +348,15 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  const forceOnboard = window.location.search.includes('onboard=1');
-  const shouldOnboard = !activeProfile.hasCompletedOnboarding || forceOnboard;
-
-  if (!window.location.hash.includes('admin') && !window.location.search.includes('nointro')) {
-    new IntroScreen(app, engine, () => {
-      if (shouldOnboard) {
-        openOnboarding('onboarding');
-      } else {
-        showToast(`Welcome back, ${activeProfile.name}!`, 1800);
-      }
-    });
-  } else if (!window.location.hash.includes('admin') && shouldOnboard) {
-    openOnboarding('onboarding');
+  const existingAuth = loadAuth();
+  if (existingAuth) {
+    startIntroOrOnboard();
+  } else {
+    pendingIntroOrOnboard = startIntroOrOnboard;
   }
 
   const refreshActionBtnVisibility = () => {
-    if (gameHud.isOverlayOpen()) {
+    if (isBlockingOverlayOpen()) {
       actionBtn.classList.remove('visible');
       return;
     }
@@ -269,7 +369,9 @@ async function bootstrap(): Promise<void> {
   });
 
   btnBattleTest.addEventListener('click', () => gameHud.startWildEncounter());
-  encounterBanner.addEventListener('click', () => gameHud.startWildEncounter());
+  encounterBanner.addEventListener('click', () => {
+    gameHud.acceptPendingEncounter();
+  });
 
   gameHud.bindCompassAction(() => {
     btnOrient.click();
@@ -414,15 +516,36 @@ async function bootstrap(): Promise<void> {
   const mpClient = new MultiplayerClient({
     onConnectedChange: (online, count) => {
       if (online) {
+        mpStatusBadge.textContent = `Online (${count})`;
+        mpStatusBadge.classList.add('online');
+        mpStatusBadge.classList.remove('offline');
         coordsLine.dataset.mp = `Online (${count})`;
       } else {
+        mpStatusBadge.textContent = 'Offline';
+        mpStatusBadge.classList.add('offline');
+        mpStatusBadge.classList.remove('online');
         delete coordsLine.dataset.mp;
       }
     },
+    onAuthOk: (record) => {
+      gameHud.handleAuthOkSave(record.saveVersion, record.state);
+      gameHud.syncGymCooldowns(record.cooldowns ?? {});
+      gameHud.flushPendingGymResults();
+    },
+    onSaveOk: (version) => {
+      gameHud.handleSaveOk(version);
+    },
+    onSaveConflict: (version, serverState) => {
+      gameHud.handleSaveConflict(version, serverState);
+    },
+    onSaveRejected: () => {
+      gameHud.handleSaveRejected();
+    },
+    onAuthFailed: (message) => {
+      showJoinOverlay(message);
+    },
     onStateSync: (serverState, msg) => {
-      gameHud.store.hydrate(serverState);
-      gameHud.saveProgress();
-      if (msg) showToast(msg, 2400);
+      gameHud.applyServerState(serverState, mpClient.getRecord()?.saveVersion ?? 0, msg);
     },
     onPositionCorrected: (row, col, facing) => {
       player.snapTo(row, col, world);
@@ -432,9 +555,6 @@ async function bootstrap(): Promise<void> {
     onRemotePlayersChanged: (players) => {
       built.syncRemotePlayers(players, baker);
       updateTileStatus();
-    },
-    onServerWildEncounter: (enc) => {
-      gameHud.startWildEncounter(enc.species, enc.level, enc.terrain);
     },
     onPvpInvite: (fromName, roomCode) => {
       gameHud.showDialogue(`${fromName} challenged you to a Link Cable PVP Battle!`, [
@@ -450,8 +570,111 @@ async function bootstrap(): Promise<void> {
       ]);
     },
     onRuleError: (msg) => showToast(msg, 2400),
+    onConfig: (config, serverNow) => {
+      gameHud.setEventConfig(config);
+      gameHud.setServerClockOffset(serverNow);
+    },
+    onGymTicket: (ticket) => gameHud.handleGymTicket(ticket),
+    onGymDenied: (reason) => gameHud.handleGymDenied(reason),
+    onBadgeGranted: (msg) => gameHud.handleBadgeGranted(msg),
+    onGymLossRecorded: (msg) => gameHud.handleGymLossRecorded(msg),
+    onGymError: (code, message) => gameHud.handleGymError(code, message),
   });
-  mpClient.connect(activeProfile, gameHud.store.state, player.row, player.col, player.facing);
+  gameHud.setSaveSyncSender((version, state) => {
+    mpClient.sendStateSync(state, version);
+  });
+  gameHud.setGymSenders(
+    (code) => mpClient.sendGymEnter(code),
+    (ticketId, won) => mpClient.sendGymResult(ticketId, won),
+    () => mpClient.isConnected()
+  );
+
+  const showJoinOverlay = (notice?: string) => {
+    clearQueuedMovement();
+    if (joinOverlayEl) {
+      const errEl = joinOverlayEl.querySelector('#pg-join-error');
+      if (errEl && notice) errEl.textContent = notice;
+      return;
+    }
+    const overlay = document.createElement('div');
+    overlay.id = 'pg-join-overlay';
+    overlay.className = 'pg-join-overlay';
+    overlay.innerHTML = `
+      <form class="pg-join-card" id="pg-join-form" autocomplete="off">
+        <h2>JOIN POKEGRID</h2>
+        <p class="pg-join-sub">Enter the 6-character code on your event slip and your trainer name. Re-entering your code recovers progress on a new phone.</p>
+        <div id="pg-join-warn-slot"></div>
+        <label class="pg-join-label" for="pg-join-code">EVENT CODE</label>
+        <input id="pg-join-code" class="pg-join-input pg-join-code" type="text" maxlength="6" placeholder="ABC234" required />
+        <label class="pg-join-label" for="pg-join-name">TRAINER NAME</label>
+        <input id="pg-join-name" class="pg-join-input" type="text" maxlength="16" placeholder="ASH" value="${activeProfile.name || ''}" required />
+        <div id="pg-join-error" class="pg-join-error" role="alert"></div>
+        <button type="submit" class="pg-join-submit" id="pg-join-submit">JOIN EVENT</button>
+      </form>
+    `;
+    app.appendChild(overlay);
+    joinOverlayEl = overlay;
+
+    if (inAppLabel) {
+      const slot = overlay.querySelector('#pg-join-warn-slot');
+      if (slot instanceof HTMLElement) renderInAppWarning(slot, false);
+    }
+
+    const codeInput = overlay.querySelector<HTMLInputElement>('#pg-join-code')!;
+    const nameInput = overlay.querySelector<HTMLInputElement>('#pg-join-name')!;
+    const errEl = overlay.querySelector<HTMLElement>('#pg-join-error')!;
+    const submitBtn = overlay.querySelector<HTMLButtonElement>('#pg-join-submit')!;
+    if (notice) errEl.textContent = notice;
+
+    codeInput.addEventListener('input', () => {
+      codeInput.value = codeInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    });
+
+    overlay.querySelector('#pg-join-form')!.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      errEl.textContent = '';
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'JOINING...';
+      void joinWithCode(codeInput.value, nameInput.value)
+        .then((res) => {
+          if (!res.ok || !res.playerId || !res.token) {
+            errEl.textContent = res.message ?? 'Could not join.';
+            submitBtn.disabled = false;
+            submitBtn.textContent = 'JOIN EVENT';
+            return;
+          }
+          if (res.name) {
+            activeProfile = { ...activeProfile, name: res.name };
+            saveTrainerProfile(activeProfile);
+            gameHud.setTrainerProfile(activeProfile, bakedAssets, false);
+          }
+          mpClient.setCredentials({ playerId: res.playerId, token: res.token });
+          overlay.remove();
+          joinOverlayEl = null;
+          showToast(
+            res.recovered ? `Session recovered for ${res.name ?? 'Trainer'}!` : `Joined as ${res.name ?? 'Trainer'}!`,
+            2600
+          );
+          mpClient.connect(activeProfile, gameHud.store.state, player.row, player.col, player.facing);
+          if (pendingIntroOrOnboard) {
+            const next = pendingIntroOrOnboard;
+            pendingIntroOrOnboard = null;
+            next();
+          }
+        })
+        .catch(() => {
+          errEl.textContent = 'Network error. Check your connection and try again.';
+          submitBtn.disabled = false;
+          submitBtn.textContent = 'JOIN EVENT';
+        });
+    });
+  };
+
+  if (existingAuth) {
+    mpClient.connect(activeProfile, gameHud.store.state, player.row, player.col, player.facing);
+  } else {
+    showJoinOverlay();
+  }
 
   const triggerInteract = () => {
     if (activeDoor) {
@@ -482,7 +705,7 @@ async function bootstrap(): Promise<void> {
       return;
     }
 
-    if (gameHud.isOverlayOpen()) return;
+    if (isBlockingOverlayOpen()) return;
 
     if (e.code === 'KeyQ') {
       e.preventDefault();
@@ -516,6 +739,7 @@ async function bootstrap(): Promise<void> {
     const d = btn.dataset.dir as Direction;
     const start = (ev: Event) => {
       ev.preventDefault();
+      if (isBlockingOverlayOpen()) return;
       pushDir(d);
     };
     const stop = () => popDir(d);
@@ -561,7 +785,7 @@ async function bootstrap(): Promise<void> {
   });
 
   renderer.domElement.addEventListener('click', (e) => {
-    if (admin.enabled || gameHud.isOverlayOpen()) return;
+    if (admin.enabled || isBlockingOverlayOpen()) return;
     const tile = pickTileFromPointer(e.clientX, e.clientY);
     if (!tile) return;
     const path = findWalkablePath(player.row, player.col, tile[0], tile[1], world);
@@ -725,6 +949,15 @@ async function bootstrap(): Promise<void> {
       autoPath = findWalkablePath(prevR, prevC, wr, wc, world);
     }
     btnGps.textContent = `GPS ±${Math.round(pos.coords.accuracy)}m`;
+    if (dist > 0) {
+      gameHud.handleGpsMoveEncounter(
+        wr,
+        wc,
+        dist * world.gps.metersPerTile,
+        isOnOrAdjacentToGrass(wr, wc, world),
+        Date.now()
+      );
+    }
     updateTileStatus();
     if (outOfBounds) {
       showToast('GPS locked — clamped to test map edge', 3000);
@@ -777,9 +1010,7 @@ async function bootstrap(): Promise<void> {
     coordsLine.textContent = `Grid (${player.row}, ${player.col}) · Facing ${player.facing.toUpperCase()}`;
     gameHud.updateZoneBanner(zoneLabel, player.row, player.col, player.facing);
     gameHud.setOverworldMusic(sem);
-
-    const inGrass = sem === SEM_TALL_GRASS;
-    encounterBanner.classList.toggle('visible', inGrass);
+    updateZeroBallsBanner();
 
     activeDoor = doorAt.get(tileKey(player.row, player.col)) ?? null;
     if (activeDoor) {
@@ -798,7 +1029,9 @@ async function bootstrap(): Promise<void> {
         .find((rp) => Math.abs(rp.row - player.row) + Math.abs(rp.col - player.col) === 1) ?? null;
 
     if (activeDoor) {
-      const label = activeDoor.name.length > 26 ? `${activeDoor.name.slice(0, 25)}…` : activeDoor.name;
+      const gym = gameHud.getGymForBuilding(activeDoor.id);
+      const rawLabel = gym ? gym.name : activeDoor.name;
+      const label = rawLabel.length > 26 ? `${rawLabel.slice(0, 25)}…` : rawLabel;
       actionBtn.textContent = `[E] ${label}`;
       refreshActionBtnVisibility();
     } else if (activeRemotePlayer) {
@@ -831,7 +1064,7 @@ async function bootstrap(): Promise<void> {
     const dt = Math.min(0.05, (now - prevTime) / 1000);
     prevTime = now;
 
-    if (!player.isMoving() && !gameHud.isOverlayOpen()) {
+    if (!player.isMoving() && !isBlockingOverlayOpen()) {
       const rawScreenDir = heldDirs.length > 0 ? heldDirs[heldDirs.length - 1] : null;
       const nextDir = rawScreenDir
         ? screenDirToGridDir(rawScreenDir, currentCamYawRad)
@@ -854,11 +1087,12 @@ async function bootstrap(): Promise<void> {
       gameHud.recordStep();
       mpClient.sendMove(player.row, player.col, player.facing);
       updateTileStatus();
-      if (!mpClient.isConnected()) {
+      if (gpsWatchId === null) {
         const sem = world.grid[player.row * world.width + player.col];
-        gameHud.checkGrassEncounterStep(sem === SEM_TALL_GRASS);
+        gameHud.handleManualStepEncounter(player.row, player.col, sem, Date.now());
       }
     }
+    gameHud.tickEncounters(Date.now());
 
     // Smooth Paper Mario orbital yaw interpolation + billboard tracking
     const desiredYawDeg = paperMarioSpin ? -liveWorldHeadingDeg : manualYawDeg;
@@ -871,6 +1105,9 @@ async function bootstrap(): Promise<void> {
     }
     built.setBillboardYaw(currentCamYawRad);
     player.setCameraYaw(currentCamYawRad);
+    if (zeroBallsBanner.classList.contains('visible')) {
+      updateZeroBallsBanner();
+    }
 
     const px = player.renderCol + 0.5;
     const pz = player.renderRow + 0.5;
@@ -895,7 +1132,9 @@ async function bootstrap(): Promise<void> {
     camera.position.copy(camPos);
     camera.lookAt(camTarget);
 
-    renderer.render(scene, camera);
+    if (!joinOverlayEl && !activeIntro && !activeOnboarding) {
+      renderer.render(scene, camera);
+    }
   };
 
   requestAnimationFrame(animate);

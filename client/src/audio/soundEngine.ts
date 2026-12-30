@@ -33,7 +33,8 @@ export type SoundEffectId =
   | 'move_wave'
   | 'move_pillar'
   | 'move_orbit'
-  | 'move_impact';
+  | 'move_impact'
+  | 'encounter_alert';
 
 /** Canonical decomp SE IDs (pokefirered/include/constants/songs.h). */
 const SE_MAP: Record<SoundEffectId, number> = {
@@ -67,6 +68,7 @@ const SE_MAP: Record<SoundEffectId, number> = {
   move_pillar: FireRedSe.SE_M_EARTHQUAKE,
   move_orbit: FireRedSe.SE_M_PSYBEAM,
   move_impact: FireRedSe.SE_M_HEADBUTT,
+  encounter_alert: FireRedSe.DING_DONG,
   caught_fanfare: 0,
   level_up: 0,
 };

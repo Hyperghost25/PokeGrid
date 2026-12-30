@@ -127,6 +127,15 @@ else
   .venv/bin/python -m pip install -r requirements.txt
 fi
 
+log "Installing root server dependencies..."
+if [[ -f "package.json" ]]; then
+  if [[ -f "package-lock.json" ]]; then
+    npm ci || npm install
+  else
+    npm install
+  fi
+fi
+
 log "Installing client dependencies (client/)..."
 if [[ -f "client/package-lock.json" ]]; then
   (cd client && npm ci)
@@ -151,6 +160,12 @@ log "Processing own world, character & v2 HUD pixel-art assets..."
 if [[ -d "pokefirered" && "$SKIP_FIRERED" -eq 0 ]]; then
   log "Processing HUD assets & converting local pokefirered data/sprites/cries..."
   .venv/bin/python scripts/ingest_hud_assets.py
+  log "Building pokefirered WASM engine (client/public/wasm/firered.wasm)..."
+  .venv/bin/python scripts/build_firered_wasm.py
+  if [[ ! -s "client/public/wasm/firered.wasm" ]]; then
+    echo "Error: firered.wasm build failed or produced an empty file." >&2
+    exit 1
+  fi
 else
   warn "Skipping pokefirered conversion. Note: the client requires client/public/data/firered_db.json and sprites to run."
 fi

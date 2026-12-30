@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { GameStore } from '../src/core/gameStore.ts';
+import { createMon } from '../src/core/monster.ts';
 import { defaultStatStages } from '../src/core/stats.ts';
 import { createDefaultProfile } from '../src/trainerProfile.ts';
 import { db, moveSlot, seeded } from './helpers.ts';
@@ -16,16 +17,25 @@ function forceSingleMove(mon: { moves: ReturnType<typeof moveSlot>[] }, move = m
   mon.moves = [move];
 }
 
-test('GameStore initial state matches the original HUD defaults', () => {
+test('GameStore initial state matches Spec 06 D8 new-game defaults', () => {
   const store = makeStore();
-  assert.equal(store.party.length, 3);
-  assert.equal(store.bag.capsules.poke_ball, 8);
+  assert.equal(store.party.length, 1);
+  assert.equal(store.party[0].species, 'charmander');
+  assert.equal(store.party[0].level, 8);
+  assert.equal(store.party[0].status, 'ok');
+  assert.equal(store.bag.capsules.poke_ball, 15);
+  assert.equal(store.bag.capsules.great_ball, 0);
+  assert.equal(store.bag.capsules.ultra_ball, 0);
+  assert.equal(store.bag.capsules.master_ball, 0);
   assert.equal(store.bag.items.potion, 5);
+  assert.equal(store.bag.items.revive, 2);
   assert.equal(store.badges.length, 8);
+  assert.equal(store.badges.every((b) => !b.earned), true);
   assert.equal(store.stepsWalked, 0);
-  assert.equal(store.creaturesCaught, 3);
+  assert.equal(store.creaturesCaught, 1);
+  assert.deepEqual(store.pcBox, []);
+  assert.deepEqual(store.defeatedTrainers, []);
   assert.equal(store.battle, null);
-  assert.equal(store.party[2].status, 'psn');
   store.recordStep();
   assert.equal(store.stepsWalked, 1);
 });
@@ -87,6 +97,10 @@ test('enemy counter turn forces a switch or whites out when the party faints', (
   assert.equal(store.activeLead.status, 'fnt');
 
   const store2 = makeStore();
+  store2.party.push(
+    createMon(db, 'pikachu', 6, undefined, seeded(8)),
+    createMon(db, 'squirtle', 5, undefined, seeded(9))
+  );
   store2.beginBattle('charmander', 50);
   forceSingleMove(store2.battleEnemy!, moveSlot({ power: 150, accuracy: 0, type: 10 }));
   store2.party[0].hp = 1;
@@ -113,7 +127,8 @@ test('battle item and ball usage consume inventory, handle full party and invali
   store.bag.items.potion = 0;
   assert.equal(store.useItemOnPartyMember('potion', 0).used, false);
 
-  // Fill the party to capacity before catching.
+  // Fill the party to capacity and seed a Master Ball to test full-party capture and consumption.
+  store.bag.capsules.master_ball = 1;
   while (store.party.length < 6) {
     store.party.push({ ...store.party[0], statStages: defaultStatStages() });
   }
@@ -121,7 +136,7 @@ test('battle item and ball usage consume inventory, handle full party and invali
   assert.equal(caught.kind, 'caught');
   assert.equal(store.bag.capsules.master_ball, 0);
   assert.equal(store.party.length, 6);
-  assert.equal(store.creaturesCaught, 4);
+  assert.equal(store.creaturesCaught, 2);
   assert.equal(store.throwBall('master_ball').kind, 'no-balls');
 
   // Weak Poke Ball on a full-HP level-50 enemy never passes all three shakes.
@@ -129,7 +144,7 @@ test('battle item and ball usage consume inventory, handle full party and invali
   store.battleEnemy!.hp = store.battleEnemy!.maxHp;
   const failed = store.throwBall('poke_ball');
   assert.equal(failed.kind, 'broke-free');
-  assert.equal(store.bag.capsules.poke_ball, 7);
+  assert.equal(store.bag.capsules.poke_ball, 14);
   assert.ok(['Oh no! The wild creature broke free!', 'Aww! It appeared to be caught!', 'Gah! It was so close, too!'].includes(
     failed.kind === 'broke-free' ? failed.message : ''
   ));
@@ -146,14 +161,17 @@ test('overworld helpers: heal, restock, profile starter sync, lead reorder', () 
   assert.equal(store.party[0].moves[0].pp, store.party[0].moves[0].maxPp);
 
   store.restock();
-  assert.equal(store.bag.capsules.poke_ball, 10);
+  assert.equal(store.bag.capsules.poke_ball, 17);
   assert.equal(store.bag.items.potion, 6);
 
   const profile = createDefaultProfile({ hasCompletedOnboarding: true });
   store.setTrainerProfile(profile);
   assert.equal(store.syncStarter('squirtle')?.species, 'squirtle');
+  assert.equal(store.party.length, 1);
   assert.equal(store.party[0].species, 'squirtle');
+  assert.equal(store.party[0].level, 8);
   assert.equal(store.syncStarter('squirtle'), null);
+  store.party.push(createMon(db, 'pikachu', 6, undefined, seeded(11)));
   assert.equal(store.reorderLead(0), false);
   assert.equal(store.reorderLead(1), true);
   assert.equal(store.party[0].species, 'pikachu');

@@ -30,6 +30,7 @@ import type { GameState } from './gameState.ts';
 import { createMon } from './monster.ts';
 import { computeWhiteoutMoneyLoss } from './overworld.ts';
 import {
+  applyExpGainToMon,
   applyItemToMon,
   awardVictoryExp,
   buildTrainerParty,
@@ -38,6 +39,7 @@ import {
   type ExpAwardResult,
   type ItemEffectResult,
 } from './progression.ts';
+import { EVENT_CONFIG, getLevelCap } from './eventConfig.ts';
 import { randomInt, type Rng } from './rng.ts';
 import { defaultStatStages, getExpProgressPct, whoGoesFirstAuthentic } from './stats.ts';
 
@@ -437,7 +439,12 @@ function awardPartyExpOnEnemyFaint(
     .filter(({ m }) => m.hp > 0 && m.heldItem === 'exp_share')
     .map(({ idx }) => idx);
 
+  const levelCap = getLevelCap(state.badges, EVENT_CONFIG.levelCaps);
+  const xpMultiplier = EVENT_CONFIG.xpMultiplier;
+  const benchXpShare = EVENT_CONFIG.benchXpShare;
   const recipients = new Set<number>([...participantAlive, ...expShareHolders]);
+  let bestParticipantExp = 0;
+
   for (const idx of recipients) {
     const mon = state.party[idx];
     if (!mon || mon.hp <= 0) continue;
@@ -446,7 +453,12 @@ function awardPartyExpOnEnemyFaint(
       participantsCount: Math.max(1, participantAlive.length),
       expShareCount: expShareHolders.length,
       isExpShareHolder,
+      levelCap,
+      xpMultiplier,
     });
+    if (!isExpShareHolder && res.expGain > bestParticipantExp) {
+      bestParticipantExp = res.expGain;
+    }
     if (idx === activeIdx) {
       events.push({ type: 'message', text: `${mon.name} gained ${res.expGain} EXP. Points!` });
       for (const seg of res.segments ?? []) {
@@ -470,6 +482,24 @@ function awardPartyExpOnEnemyFaint(
       }
       if (res.evolvedFrom) {
         events.push({ type: 'message', text: `What? ${res.evolvedFrom} evolved into ${mon.name}!` });
+      }
+    }
+  }
+
+  if (bestParticipantExp > 0 && benchXpShare > 0) {
+    const benchExp = Math.floor(bestParticipantExp * benchXpShare);
+    if (benchExp > 0) {
+      for (let idx = 0; idx < state.party.length; idx++) {
+        if (recipients.has(idx)) continue;
+        const mon = state.party[idx];
+        if (!mon || mon.hp <= 0 || mon.status === 'fnt') continue;
+        const bRes = applyExpGainToMon(db, mon, benchExp, { levelCap });
+        if (bRes.expGain > 0) {
+          events.push({ type: 'message', text: `${mon.name} gained ${bRes.expGain} bench EXP.` });
+        }
+        if (bRes.evolvedFrom) {
+          events.push({ type: 'message', text: `What? ${bRes.evolvedFrom} evolved into ${mon.name}!` });
+        }
       }
     }
   }

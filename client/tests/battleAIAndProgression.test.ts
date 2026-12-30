@@ -167,6 +167,8 @@ test('Overworld: Water/Fishing encounters, Repel filtering, 5-step Poison tick, 
 
   // Mart & PC Box
   const store = new GameStore(createDefaultProfile({ hasCompletedOnboarding: true }), db, seeded(1));
+  store.party.push(mon('pikachu', 6), mon('squirtle', 5));
+  store.state.money = 3000;
   const startMoney = store.money;
   assert.equal(store.buyMartItem('super_potion', 700, 'items', 1).ok, true);
   assert.equal(store.money, startMoney - 700);
