@@ -30,7 +30,12 @@ export class WasmAudioStream {
     this.nextTime = ctx.currentTime + 0.02;
 
     const schedule = () => {
-      if (this.sound.muted || !this.gain) return;
+      if (!this.gain) return;
+      if (this.sound.muted) {
+        this.gain.gain.value = 0;
+        return;
+      }
+      this.gain.gain.value = 0.85;
       // Render 100 ms chunks ahead of the audio clock to avoid underruns.
       const chunkFrames = Math.floor(ctx.sampleRate * 0.1);
       if (this.nextTime < ctx.currentTime) this.nextTime = ctx.currentTime + 0.01;

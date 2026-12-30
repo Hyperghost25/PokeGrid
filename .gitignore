@@ -49,3 +49,7 @@ firered_wasm/obj/
 firered_wasm/tools/
 client/public/wasm/
 client/public/assets/fonts/
+
+# Local runtime server data & agent configs
+server/data/
+.agents/

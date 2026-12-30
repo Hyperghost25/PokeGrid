@@ -319,6 +319,7 @@ export class WasmBattleStage {
     window.addEventListener('keydown', this.onKeyDownBound, true);
     window.addEventListener('keyup', this.onKeyUpBound, true);
 
+    this.sound.wasmAudio.setBattleEngine(this.wasm);
     this.audioStream = new WasmAudioStream(this.wasm, this.sound);
     this.audioStream.start();
     this.wasm.stepFrame(0, 0);
@@ -352,6 +353,7 @@ export class WasmBattleStage {
 
   public unmount(): void {
     this.mounted = false;
+    this.sound.wasmAudio.setBattleEngine(null);
     this.audioStream?.stop();
     this.audioStream = null;
     this.wasm.stopAllSound();

@@ -261,3 +261,47 @@ test('firered.wasm executes native PVP battle with host-controlled opponent move
   assert.equal(input, HostInputMode.OVER, 'Lv50 Thunder should KO Lv5 Squirtle in native WASM PVP');
   assert.equal(wasm.getBattleOutcome(), BattleOutcome.WON);
 });
+
+test('firered.wasm renders real m4a PCM audio for FireRed BGM, SFX, and Pokémon cries', async () => {
+  const wasm = await FireRedWasmEngine.fromBytes(wasmBytes);
+  wasm.reset(42);
+
+  const measureRms = (pcm: Float32Array): { rms: number; peak: number } => {
+    let sum = 0;
+    let peak = 0;
+    for (let i = 0; i < pcm.length; i++) {
+      const s = pcm[i]!;
+      assert.ok(Number.isFinite(s) && Math.abs(s) <= 1.0, `Sample out of bounds: ${s}`);
+      sum += s * s;
+      const a = Math.abs(s);
+      if (a > peak) peak = a;
+    }
+    return { rms: Math.sqrt(sum / Math.max(1, pcm.length)), peak };
+  };
+
+  // Silence initially before any BGM/SFX starts
+  const silent = measureRms(wasm.renderAudio(48000, 1024));
+  assert.equal(silent.peak, 0);
+
+  // Wild battle music (MUS_VS_WILD = 298)
+  wasm.playBgm(298);
+  let bgmStats = { rms: 0, peak: 0 };
+  for (let i = 0; i < 6; i++) {
+    bgmStats = measureRms(wasm.renderAudio(48000, 1024));
+  }
+  assert.ok(bgmStats.rms > 0.01 && bgmStats.peak > 0.05, `Expected live m4a BGM waveform, got rms=${bgmStats.rms}`);
+
+  // UI/Move SE (SE_M_THUNDERBOLT = 113)
+  wasm.stopAllSound();
+  wasm.renderAudio(48000, 1024);
+  wasm.playSe(113);
+  const seStats = measureRms(wasm.renderAudio(48000, 2048));
+  assert.ok(seStats.rms > 0.01 && seStats.peak > 0.05, `Expected live m4a SFX waveform, got rms=${seStats.rms}`);
+
+  // Pokémon compressed cry (Pikachu = 25)
+  wasm.stopAllSound();
+  wasm.renderAudio(48000, 1024);
+  wasm.playCry(25, 0, 0);
+  const cryStats = measureRms(wasm.renderAudio(48000, 2048));
+  assert.ok(cryStats.rms > 0.01 && cryStats.peak > 0.05, `Expected live DPCM cry waveform, got rms=${cryStats.rms}`);
+});

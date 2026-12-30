@@ -990,8 +990,11 @@ u32 fr_render_audio_samples(u32 sampleRate, u32 numFrames)
 __attribute__((export_name("fr_render_audio")))
 void fr_render_audio(u32 outPtr, u32 sampleRate, u32 numFrames)
 {
-    float *out = (float *)(uintptr_t)outPtr;
-    if (!out || numFrames == 0) return;
+    float *out = outPtr ? (float *)(uintptr_t)outPtr : sWasmAudioOut;
+    if (!outPtr && numFrames > WASM_AUDIO_MAX_FRAMES) {
+        numFrames = WASM_AUDIO_MAX_FRAMES;
+    }
+    if (numFrames == 0) return;
     if (sampleRate < 8000) sampleRate = 48000;
 
     if (!gWasmSoundInfoPtr) {

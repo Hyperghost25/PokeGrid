@@ -82,6 +82,7 @@ export class FireRedWasmAudio {
   private readonly sound: BattleSoundEngine;
   private enginePromise: Promise<FireRedWasmEngine> | null = null;
   private engine: FireRedWasmEngine | null = null;
+  private battleEngine: FireRedWasmEngine | null = null;
   private stream: WasmAudioStream | null = null;
   private currentBgm: number | null = null;
   private paused = false;
@@ -113,8 +114,13 @@ export class FireRedWasmAudio {
 
   private getEngine(): FireRedWasmEngine | null {
     if (this.sound.muted) return null;
+    if (this.battleEngine) return this.battleEngine;
     this.unlock();
     return this.engine;
+  }
+
+  public setBattleEngine(engine: FireRedWasmEngine | null): void {
+    this.battleEngine = engine;
   }
 
   public playBgm(songId: number): void {
