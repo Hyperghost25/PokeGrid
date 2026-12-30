@@ -2,12 +2,16 @@ import { localStorageAdapter, type StorageAdapter } from './storage/browserStora
 
 export type TrainerGender = 'boy' | 'girl';
 export type TrainerArchetype = 'ace' | 'trailblazer' | 'ranger' | 'skater' | 'scholar' | 'camper';
+export type TopStyleId = 'tshirt' | 'hoodie' | 'jacket' | 'vest';
+export type BottomStyleId = 'jeans' | 'shorts' | 'skirt' | 'cargo';
 export type HairStyleId = 'spiky' | 'bob' | 'wavy' | 'ponytail';
 export type HeadgearId =
   | 'cap'
   | 'beanie'
   | 'beret'
   | 'visor'
+  | 'glasses'
+  | 'backpack'
   | 'cone'
   | 'tophat'
   | 'banana'
@@ -17,6 +21,7 @@ export type HeadgearId =
   | 'frog'
   | 'tinfoil'
   | 'none';
+export type MiscItemId = HeadgearId;
 export type StarterSlug = 'charmander' | 'squirtle' | 'bulbasaur' | 'pikachu';
 
 export interface ColorRamp {
@@ -42,13 +47,30 @@ export interface TrainerProfile {
   title: string;
   gender: TrainerGender;
   archetype: TrainerArchetype;
+  topId?: TopStyleId;
+  bottomId?: BottomStyleId;
   hairId: HairStyleId;
   headgearId: HeadgearId;
+  miscId?: MiscItemId;
   ramps: TrainerColorRamps;
   starterSpecies: StarterSlug;
   trainerIdNo: string;
   createdAt: number;
 }
+
+export const TOP_OPTIONS: Array<{ id: TopStyleId; label: string }> = [
+  { id: 'tshirt', label: 'T-Shirt' },
+  { id: 'hoodie', label: 'Hoodie' },
+  { id: 'jacket', label: 'Jacket' },
+  { id: 'vest', label: 'Vest' },
+];
+
+export const BOTTOM_OPTIONS: Array<{ id: BottomStyleId; label: string }> = [
+  { id: 'jeans', label: 'Jeans' },
+  { id: 'shorts', label: 'Shorts' },
+  { id: 'skirt', label: 'Skirt' },
+  { id: 'cargo', label: 'Cargo' },
+];
 
 export const HAIR_OPTIONS: Array<{ id: HairStyleId; label: string }> = [
   { id: 'spiky', label: 'Spiky' },
@@ -60,13 +82,15 @@ export const HAIR_OPTIONS: Array<{ id: HairStyleId; label: string }> = [
 export const HEADGEAR_OPTIONS: Array<{ id: HeadgearId; label: string; group: 'std' | 'funny' }> = [
   { id: 'cap', label: 'Cap', group: 'std' },
   { id: 'beanie', label: 'Beanie', group: 'std' },
-  { id: 'beret', label: 'Safari', group: 'std' },
   { id: 'visor', label: 'Visor', group: 'std' },
-  { id: 'none', label: 'No Hat', group: 'std' },
+  { id: 'glasses', label: 'Glasses', group: 'std' },
+  { id: 'backpack', label: 'Backpack', group: 'std' },
+  { id: 'crown', label: 'Crown', group: 'std' },
+  { id: 'none', label: 'None', group: 'std' },
+  { id: 'beret', label: 'Safari', group: 'funny' },
   { id: 'cone', label: 'Cone Head', group: 'funny' },
   { id: 'tophat', label: 'Top Hat', group: 'funny' },
   { id: 'banana', label: 'Banana', group: 'funny' },
-  { id: 'crown', label: 'Crown', group: 'funny' },
   { id: 'propeller', label: 'Propeller', group: 'funny' },
   { id: 'magikarp', label: 'Magikarp', group: 'funny' },
   { id: 'frog', label: 'Frog Hat', group: 'funny' },
@@ -77,7 +101,6 @@ export const FIXED_COLOR_HEADGEAR = new Set<HeadgearId>([
   'cone',
   'tophat',
   'banana',
-  'crown',
   'propeller',
   'magikarp',
   'frog',
@@ -238,11 +261,14 @@ export function createDefaultProfile(overrides?: Partial<TrainerProfile>): Train
   return {
     hasCompletedOnboarding: false,
     name: 'RED',
-    title: 'EXPLORER',
+    title: 'TRAINER',
     gender: 'boy',
     archetype: 'ace',
+    topId: 'jacket',
+    bottomId: 'jeans',
     hairId: 'spiky',
     headgearId: 'cap',
+    miscId: 'cap',
     ramps: {
       skin: SKIN_RAMPS[0],
       hair: HAIR_RAMPS[1],
@@ -299,13 +325,17 @@ export function loadTrainerProfile(storage: StorageAdapter = localStorageAdapter
           backpack: findNearestRamp(BACKPACK_RAMPS, parsed.bagColor),
         };
 
+    const miscId: MiscItemId = parsed.miscId ?? parsed.headgearId ?? base.headgearId;
     return {
       ...base,
       ...parsed,
       gender: parsed.gender === 'girl' ? 'girl' : 'boy',
       archetype,
+      topId: parsed.topId ?? base.topId,
+      bottomId: parsed.bottomId ?? (parsed.gender === 'girl' ? 'skirt' : base.bottomId),
       hairId: parsed.hairId ?? base.hairId,
-      headgearId: parsed.headgearId ?? base.headgearId,
+      headgearId: miscId,
+      miscId,
       ramps,
     };
   } catch {

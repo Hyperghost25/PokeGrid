@@ -14,7 +14,6 @@ import { getExpForLevel, getExpProgressPct, getAuthenticTypeEffectiveness } from
 import { FireRedEngine, type MonInstance } from './engine/fireredEngine';
 import type { BakedCharacterOutput } from './spriteBaker';
 import {
-  ARCHETYPE_PRESETS,
   createDefaultProfile,
   type StarterSlug,
   type TrainerProfile,
@@ -2391,8 +2390,7 @@ export class GameHud {
 
     if (this.activeModal === 'trainer') {
       const earnedCount = this.badges.filter((b) => b.earned).length;
-      const preset = ARCHETYPE_PRESETS[this.trainerProfile.archetype] ?? ARCHETYPE_PRESETS.ace;
-      const cardImgSrc = this.bakedCardDataUrl ?? preset.cardUrl;
+      const cardImgSrc = this.bakedCardDataUrl ?? '/assets/ui/v2/layers/walk_base_boy.png';
       this.modalBody.innerHTML = trainerModalHtml({
         profile: this.trainerProfile,
         badges: this.badges,

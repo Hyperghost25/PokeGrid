@@ -5,8 +5,8 @@ import {
   type BakedCharacterOutput,
 } from './spriteBaker';
 import {
-  ARCHETYPE_PRESETS,
   BACKPACK_RAMPS,
+  BOTTOM_OPTIONS,
   HAIR_OPTIONS,
   HAIR_RAMPS,
   HEADGEAR_OPTIONS,
@@ -15,11 +15,13 @@ import {
   PANTS_RAMPS,
   saveTrainerProfile,
   SKIN_RAMPS,
+  TOP_OPTIONS,
+  type BottomStyleId,
   type ColorRamp,
   type HairStyleId,
   type HeadgearId,
   type StarterSlug,
-  type TrainerArchetype,
+  type TopStyleId,
   type TrainerColorRamps,
   type TrainerGender,
   type TrainerProfile,
@@ -123,13 +125,6 @@ export class OnboardingScreen {
   private refreshVisualPreviews(): void {
     const cardImg = this.root.querySelector<HTMLImageElement>('#pg-baked-card-img');
     if (cardImg) cardImg.src = this.baked.cardDataUrl;
-    this.root.querySelectorAll<HTMLButtonElement>('.pg-arch-tab[data-arch]').forEach((btn) => {
-      const arch = btn.dataset.arch as TrainerArchetype | undefined;
-      const img = btn.querySelector<HTMLImageElement>('img');
-      if (arch && img) {
-        img.src = this.baker.bakeCharacterAssets({ ...this.draft, archetype: arch }).cardDataUrl;
-      }
-    });
     this.paintWalkCanvas();
   }
 
@@ -199,7 +194,6 @@ export class OnboardingScreen {
         ? ['PROF. OAK', 'TRAINER CARD', 'PARTNER', 'START']
         : ['TRAINER LOCKER'];
 
-    const archPreset = ARCHETYPE_PRESETS[this.draft.archetype];
     const starterMeta = STARTERS.find((s) => s.slug === this.draft.starterSpecies) ?? STARTERS[0];
 
     let stageHtml = '';
@@ -242,8 +236,8 @@ export class OnboardingScreen {
                 <img id="pg-baked-card-img" src="${this.baked.cardDataUrl}" alt="Trainer Card Sprite" />
               </div>
               <div class="pg-card-stand-foot">
-                <span>${archPreset.label}</span>
-                <span>${this.draft.headgearId.toUpperCase()}</span>
+                <span>${this.draft.gender.toUpperCase()}</span>
+                <span>${(this.draft.miscId ?? this.draft.headgearId).toUpperCase()}</span>
               </div>
             </div>
 
@@ -276,27 +270,29 @@ export class OnboardingScreen {
             </div>
 
             <div class="pg-locker-section">
-              <div class="pg-locker-sec-title">01 · ARCHETYPE &amp; SILHOUETTE (${this.draft.gender.toUpperCase()})</div>
-              <div class="pg-arch-row six">
-                ${(Object.keys(ARCHETYPE_PRESETS) as TrainerArchetype[])
-                  .map((key) => {
-                    const p = ARCHETYPE_PRESETS[key];
-                    const thumbUrl = this.baker.bakeCharacterAssets({ ...this.draft, archetype: key }).cardDataUrl;
-                    return `
-                      <button
-                        type="button"
-                        class="pg-arch-tab ${this.draft.archetype === key ? 'active' : ''}"
-                        data-arch="${key}"
-                      >
-                        <img src="${thumbUrl}" alt="${p.label}" />
-                        <span>${p.shortLabel}</span>
-                      </button>
-                    `;
-                  })
-                  .join('')}
-              </div>
+              <div class="pg-locker-sec-title">01 · STYLE (${this.draft.gender.toUpperCase()})</div>
 
               <div class="pg-shape-pair">
+                <div class="pg-shape-group">
+                  <span>TOP</span>
+                  <div class="pg-chip-row">
+                    ${TOP_OPTIONS.map(
+                      (t) => `
+                      <button type="button" class="pg-shape-chip ${(this.draft.topId ?? 'jacket') === t.id ? 'active' : ''}" data-top="${t.id}">${t.label}</button>
+                    `
+                    ).join('')}
+                  </div>
+                </div>
+                <div class="pg-shape-group">
+                  <span>BOTTOM</span>
+                  <div class="pg-chip-row">
+                    ${BOTTOM_OPTIONS.map(
+                      (b) => `
+                      <button type="button" class="pg-shape-chip ${(this.draft.bottomId ?? (this.draft.gender === 'girl' ? 'skirt' : 'jeans')) === b.id ? 'active' : ''}" data-bottom="${b.id}">${b.label}</button>
+                    `
+                    ).join('')}
+                  </div>
+                </div>
                 <div class="pg-shape-group">
                   <span>HAIR</span>
                   <div class="pg-chip-row">
@@ -308,24 +304,24 @@ export class OnboardingScreen {
                   </div>
                 </div>
                 <div class="pg-shape-group">
-                  <span>HATS</span>
+                  <span>MISC</span>
                   <div class="pg-chip-row">
                     ${HEADGEAR_OPTIONS.filter((g) => g.group === 'std')
                       .map(
                         (g) => `
-                      <button type="button" class="pg-shape-chip ${this.draft.headgearId === g.id ? 'active' : ''}" data-gear="${g.id}">${g.label}</button>
+                      <button type="button" class="pg-shape-chip ${(this.draft.miscId ?? this.draft.headgearId) === g.id ? 'active' : ''}" data-gear="${g.id}">${g.label}</button>
                     `
                       )
                       .join('')}
                   </div>
                 </div>
                 <div class="pg-shape-group">
-                  <span>FUNNY HATS</span>
+                  <span>FUNNY MISC</span>
                   <div class="pg-chip-row">
                     ${HEADGEAR_OPTIONS.filter((g) => g.group === 'funny')
                       .map(
                         (g) => `
-                      <button type="button" class="pg-shape-chip funny ${this.draft.headgearId === g.id ? 'active' : ''}" data-gear="${g.id}">${g.label}</button>
+                      <button type="button" class="pg-shape-chip funny ${(this.draft.miscId ?? this.draft.headgearId) === g.id ? 'active' : ''}" data-gear="${g.id}">${g.label}</button>
                     `
                       )
                       .join('')}
@@ -335,13 +331,13 @@ export class OnboardingScreen {
             </div>
 
             <div class="pg-locker-section">
-              <div class="pg-locker-sec-title">02 · LAYER PALETTE RAMPS (CARD + WALK SYNC)</div>
+              <div class="pg-locker-sec-title">02 · COLORS</div>
               ${this.renderRampRow('Skin', 'skin', SKIN_RAMPS)}
+              ${this.renderRampRow('Top', 'jacket', JACKET_RAMPS)}
+              ${this.renderRampRow('Bottom', 'pants', PANTS_RAMPS)}
               ${this.renderRampRow('Hair', 'hair', HAIR_RAMPS)}
-              ${this.renderRampRow('Headgear', 'headgear', HEADGEAR_RAMPS)}
-              ${this.renderRampRow('Jacket', 'jacket', JACKET_RAMPS)}
-              ${this.renderRampRow('Pants', 'pants', PANTS_RAMPS)}
-              ${this.renderRampRow('Backpack', 'backpack', BACKPACK_RAMPS)}
+              ${this.renderRampRow('Misc', 'headgear', HEADGEAR_RAMPS)}
+              ${this.renderRampRow('Pack', 'backpack', BACKPACK_RAMPS)}
             </div>
           </div>
         </div>
@@ -401,7 +397,7 @@ export class OnboardingScreen {
               <div class="pg-lab-speaker-tag">PASS ISSUED · ID #${this.draft.trainerIdNo}</div>
               <h2>WELCOME, ${this.draft.name || 'RED'}!</h2>
               <div class="pg-pass-rows">
-                <div><span>CLASS</span><strong>${archPreset.label}</strong></div>
+                <div><span>STYLE</span><strong>${this.draft.gender.toUpperCase()} · ${(this.draft.topId ?? 'jacket').toUpperCase()}</strong></div>
                 <div><span>LEAD MON</span><strong>${starterMeta.name} Lv.${this.starterLevel}</strong></div>
                 <div><span>OVERWORLD</span><strong>SYNCED 4×4 WALK</strong></div>
               </div>
@@ -522,20 +518,27 @@ export class OnboardingScreen {
       });
     });
 
-    this.root.querySelectorAll<HTMLElement>('.pg-arch-tab').forEach((btn) => {
+    this.root.querySelectorAll<HTMLElement>('[data-top]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const arch = btn.dataset.arch as TrainerArchetype;
-        const preset = ARCHETYPE_PRESETS[arch];
-        if (!preset) return;
-        this.draft.archetype = arch;
-        this.draft.title = preset.defaultTitle;
-        this.draft.headgearId = preset.defaultHeadgear;
-        this.draft.ramps = {
-          ...this.draft.ramps,
-          ...preset.ramps,
-        };
+        const topId = btn.dataset.top as TopStyleId;
+        if (!topId) return;
+        this.draft.topId = topId;
         this.rebake();
-        this.render();
+        this.root.querySelectorAll('[data-top]').forEach((el) => {
+          el.classList.toggle('active', (el as HTMLElement).dataset.top === topId);
+        });
+      });
+    });
+
+    this.root.querySelectorAll<HTMLElement>('[data-bottom]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const bottomId = btn.dataset.bottom as BottomStyleId;
+        if (!bottomId) return;
+        this.draft.bottomId = bottomId;
+        this.rebake();
+        this.root.querySelectorAll('[data-bottom]').forEach((el) => {
+          el.classList.toggle('active', (el as HTMLElement).dataset.bottom === bottomId);
+        });
       });
     });
 
@@ -556,6 +559,7 @@ export class OnboardingScreen {
         const gearId = btn.dataset.gear as HeadgearId;
         if (!gearId) return;
         this.draft.headgearId = gearId;
+        this.draft.miscId = gearId;
         this.rebake();
         this.root.querySelectorAll('[data-gear]').forEach((el) => {
           el.classList.toggle('active', (el as HTMLElement).dataset.gear === gearId);

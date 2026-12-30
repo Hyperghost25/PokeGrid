@@ -1,12 +1,11 @@
 import {
-  ARCHETYPE_PRESETS,
+  BOTTOM_OPTIONS,
   FIXED_COLOR_HEADGEAR,
   HAIR_OPTIONS,
-  HEADGEAR_OPTIONS,
+  TOP_OPTIONS,
   type ColorRamp,
   type HairStyleId,
   type HeadgearId,
-  type TrainerArchetype,
   type TrainerGender,
   type TrainerProfile,
 } from './trainerProfile';
@@ -452,38 +451,21 @@ export class SpriteBaker {
   private onLoadCb?: () => void;
 
   constructor(private readonly legacyWalkImg: HTMLImageElement) {
-    (Object.keys(ARCHETYPE_PRESETS) as TrainerArchetype[]).forEach((arch) => {
-      this.registerLayerImg(`card_base_${arch}`, `/assets/ui/v2/layers/card_base_${arch}.png`);
-      this.registerLayerImg(`card_base_girl_${arch}`, `/assets/ui/v2/layers/card_base_girl_${arch}.png`);
+    this.registerLayerImg('walk_base_boy', '/assets/ui/v2/layers/walk_base_boy.png');
+    this.registerLayerImg('walk_base_girl', '/assets/ui/v2/layers/walk_base_girl.png');
+    TOP_OPTIONS.forEach((t) => {
+      this.registerLayerImg(`walk_top_${t.id}`, `/assets/ui/v2/layers/walk_top_${t.id}.png`);
     });
-    HAIR_OPTIONS.forEach((h) => {
-      this.registerLayerImg(`card_hair_${h.id}`, `/assets/ui/v2/layers/card_hair_${h.id}.png`);
+    BOTTOM_OPTIONS.forEach((b) => {
+      this.registerLayerImg(`walk_bottom_${b.id}`, `/assets/ui/v2/layers/walk_bottom_${b.id}.png`);
     });
-    HEADGEAR_OPTIONS.forEach((g) => {
-      if (g.id === 'none') return;
-      this.registerLayerImg(`card_hat_${g.id}`, `/assets/ui/v2/layers/card_hat_${g.id}.png`);
-    });
-    for (const arch of ['ace', 'trailblazer', 'ranger', 'skater', 'scholar', 'camper'] as const) {
-      this.registerLayerImg(`walk_base_${arch}`, `/assets/ui/v2/layers/walk_base_${arch}.png`);
-      this.registerLayerImg(`walk_base_girl_${arch}`, `/assets/ui/v2/layers/walk_base_girl_${arch}.png`);
-    }
     HAIR_OPTIONS.forEach((h) => {
       this.registerLayerImg(`walk_hair_${h.id}`, `/assets/ui/v2/layers/walk_hair_${h.id}.png`);
     });
-    for (const hid of [
-      'cap',
-      'beanie',
-      'beret',
-      'visor',
-      'cone',
-      'tophat',
-      'banana',
-      'crown',
-      'propeller',
-      'magikarp',
-      'frog',
-      'tinfoil',
-    ] as const) {
+    for (const mid of ['cap', 'beanie', 'visor', 'glasses', 'backpack', 'crown'] as const) {
+      this.registerLayerImg(`walk_misc_${mid}`, `/assets/ui/v2/layers/walk_misc_${mid}.png`);
+    }
+    for (const hid of ['beret', 'cone', 'tophat', 'banana', 'propeller', 'magikarp', 'frog', 'tinfoil'] as const) {
       this.registerLayerImg(`walk_hat_${hid}`, `/assets/ui/v2/layers/walk_hat_${hid}.png`);
     }
   }
@@ -512,78 +494,46 @@ export class SpriteBaker {
     profile: TrainerProfile,
     modularOverrides?: ModularLayerSources
   ): BakedCharacterOutput {
-    const baseKey =
-      profile.gender === 'girl'
-        ? `card_base_girl_${profile.archetype}`
-        : `card_base_${profile.archetype}`;
-    const cardBase =
-      modularOverrides?.cardBase ??
-      this.getReadyImg(baseKey) ??
-      this.getReadyImg(`card_base_${profile.archetype}`);
-    const cardHair = modularOverrides?.cardHair ?? this.getReadyImg(`card_hair_${profile.hairId}`);
-    const cardHat =
-      profile.headgearId === 'none'
-        ? undefined
-        : modularOverrides?.cardHeadgear ?? this.getReadyImg(`card_hat_${profile.headgearId}`);
+    const miscId = profile.miscId ?? profile.headgearId;
+    const topId = profile.topId ?? 'jacket';
+    const bottomId = profile.bottomId ?? (profile.gender === 'girl' ? 'skirt' : 'jeans');
 
-    // 1. Card Portrait Canvas (160x224: Base -> Hair -> Headgear)
-    let bakedCardCanvas: HTMLCanvasElement;
-    if (cardBase) {
-      bakedCardCanvas = recolorReservedBaseLayer(cardBase, profile);
-      const ctx = bakedCardCanvas.getContext('2d');
-      if (ctx) {
-        ctx.imageSmoothingEnabled = false;
-        if (cardHair) {
-          ctx.drawImage(recolorGrayscaleOverlay(cardHair, profile.ramps.hair), 0, 0);
-        }
-        if (cardHat) {
-          if (FIXED_COLOR_HEADGEAR.has(profile.headgearId)) {
-            ctx.drawImage(cardHat, 0, 0);
-          } else {
-            ctx.drawImage(recolorGrayscaleOverlay(cardHat, profile.ramps.headgear), 0, 0);
-          }
-        }
-      }
-    } else {
-      bakedCardCanvas = document.createElement('canvas');
-      bakedCardCanvas.width = 160;
-      bakedCardCanvas.height = 224;
-    }
-
-    // 2. Overworld 4x4 Walk Canvas (Base -> Styled Hair -> Hat)
-    const walkKey =
-      profile.gender === 'girl'
-        ? `walk_base_girl_${profile.archetype}`
-        : `walk_base_${profile.archetype}`;
-    const fallbackWalkKey = profile.gender === 'girl' ? 'walk_base_girl_ace' : 'walk_base_ace';
+    // 1. Overworld 4x4 Walk Canvas (Base -> Bottom -> Top -> Hair -> Misc)
     const walkBase =
       modularOverrides?.walkBase ??
-      this.getReadyImg(walkKey) ??
-      this.getReadyImg(`walk_base_${profile.archetype}`) ??
-      this.getReadyImg(fallbackWalkKey) ??
-      this.getReadyImg('walk_base_ace');
+      this.getReadyImg(`walk_base_${profile.gender}`) ??
+      this.getReadyImg('walk_base_boy');
+    const walkBottom = this.getReadyImg(`walk_bottom_${bottomId}`);
+    const walkTop = this.getReadyImg(`walk_top_${topId}`);
     const walkHair = modularOverrides?.walkHair ?? this.getReadyImg(`walk_hair_${profile.hairId}`);
-    const walkHat =
-      profile.headgearId === 'none'
+    const walkMisc =
+      miscId === 'none'
         ? undefined
-        : modularOverrides?.walkHeadgear ?? this.getReadyImg(`walk_hat_${profile.headgearId}`);
+        : modularOverrides?.walkHeadgear ??
+          this.getReadyImg(`walk_misc_${miscId}`) ??
+          this.getReadyImg(`walk_hat_${miscId}`);
 
     let bakedWalkCanvas: HTMLCanvasElement;
-    if (walkBase && (walkHair || walkHat || profile.headgearId === 'none')) {
+    if (walkBase) {
       bakedWalkCanvas = recolorReservedBaseLayer(walkBase, profile);
       const ctx = bakedWalkCanvas.getContext('2d');
       if (ctx) {
         ctx.imageSmoothingEnabled = false;
+        if (walkBottom) {
+          ctx.drawImage(recolorGrayscaleOverlay(walkBottom, profile.ramps.pants), 0, 0);
+        }
+        if (walkTop) {
+          ctx.drawImage(recolorGrayscaleOverlay(walkTop, profile.ramps.jacket), 0, 0);
+        }
         if (walkHair) {
           ctx.drawImage(recolorGrayscaleOverlay(walkHair, profile.ramps.hair), 0, 0);
         } else {
           paintChibiWalkHair(bakedWalkCanvas, profile);
         }
-        if (walkHat) {
+        if (walkMisc) {
+          const miscRamp = miscId === 'backpack' ? profile.ramps.backpack : profile.ramps.headgear;
           ctx.drawImage(
-            FIXED_COLOR_HEADGEAR.has(profile.headgearId)
-              ? walkHat
-              : recolorGrayscaleOverlay(walkHat, profile.ramps.headgear),
+            FIXED_COLOR_HEADGEAR.has(miscId) ? walkMisc : recolorGrayscaleOverlay(walkMisc, miscRamp),
             0,
             0
           );
@@ -593,11 +543,24 @@ export class SpriteBaker {
       bakedWalkCanvas = recolorLegacyWalkSheet(this.legacyWalkImg, profile);
     }
 
+    // 2. Card Portrait Canvas (160x224) rendered from the baked front-idle sprite
+    // so the Trainer Card and overworld sprite always match 1:1.
+    const bakedCardCanvas = document.createElement('canvas');
+    bakedCardCanvas.width = 160;
+    bakedCardCanvas.height = 224;
+    const cardCtx = bakedCardCanvas.getContext('2d');
+    if (cardCtx) {
+      cardCtx.imageSmoothingEnabled = false;
+      const fw = bakedWalkCanvas.width / 4;
+      const fh = bakedWalkCanvas.height / 4;
+      cardCtx.drawImage(bakedWalkCanvas, 0, 0, fw, fh, 12, 36, 136, 172);
+    }
+
     return {
       bakedCardCanvas,
       bakedWalkCanvas,
       cardDataUrl: bakedCardCanvas.toDataURL('image/png'),
-      isModularLayered: Boolean(cardBase && cardHair),
+      isModularLayered: Boolean(walkBase && walkTop && walkBottom && walkHair),
     };
   }
 }
