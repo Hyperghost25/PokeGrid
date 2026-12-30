@@ -8,6 +8,7 @@ import { IntroScreen } from './introScreen';
 import { OnboardingScreen, type OnboardingMode } from './onboardingScreen';
 import { PlayerController } from './player';
 import { SpriteBaker } from './spriteBaker';
+import { MultiplayerClient, type RemotePlayerState } from './net/mpClient';
 import { loadAllAssetTextures } from './textures';
 import { loadTrainerProfile, type TrainerProfile } from './trainerProfile';
 import {
@@ -201,6 +202,7 @@ async function bootstrap(): Promise<void> {
         bakedAssets = baked;
         player.setCustomSheetCanvas(baked.bakedWalkCanvas);
         gameHud.setTrainerProfile(saved, baked, completedMode === 'onboarding');
+        mpClient?.sendProfileUpdate(saved);
         showToast(
           completedMode === 'onboarding'
             ? `Welcome, ${saved.name}! Go explore PokéGrid!`
@@ -258,7 +260,7 @@ async function bootstrap(): Promise<void> {
       actionBtn.classList.remove('visible');
       return;
     }
-    if (activeDoor || activeSign || activeNpc) actionBtn.classList.add('visible');
+    if (activeDoor || activeSign || activeNpc || activeRemotePlayer) actionBtn.classList.add('visible');
   };
 
   btnToolsToggle.addEventListener('click', () => {
@@ -407,11 +409,58 @@ async function bootstrap(): Promise<void> {
   let activeDoor: BuildingSpec | null = null;
   let activeSign: SignSpec | null = null;
   let activeNpc: NpcSpec | null = null;
+  let activeRemotePlayer: RemotePlayerState | null = null;
+
+  const mpClient = new MultiplayerClient({
+    onConnectedChange: (online, count) => {
+      if (online) {
+        coordsLine.dataset.mp = `Online (${count})`;
+      } else {
+        delete coordsLine.dataset.mp;
+      }
+    },
+    onStateSync: (serverState, msg) => {
+      gameHud.store.hydrate(serverState);
+      gameHud.saveProgress();
+      if (msg) showToast(msg, 2400);
+    },
+    onPositionCorrected: (row, col, facing) => {
+      player.snapTo(row, col, world);
+      player.setFacing(facing);
+      updateTileStatus();
+    },
+    onRemotePlayersChanged: (players) => {
+      built.syncRemotePlayers(players, baker);
+      updateTileStatus();
+    },
+    onServerWildEncounter: (enc) => {
+      gameHud.startWildEncounter(enc.species, enc.level, enc.terrain);
+    },
+    onPvpInvite: (fromName, roomCode) => {
+      gameHud.showDialogue(`${fromName} challenged you to a Link Cable PVP Battle!`, [
+        {
+          label: 'Accept Duel!',
+          primary: true,
+          onClick: () => {
+            gameHud.closeModal();
+            gameHud.joinPvpRoom(roomCode);
+          },
+        },
+        { label: 'Decline', onClick: () => gameHud.closeModal() },
+      ]);
+    },
+    onRuleError: (msg) => showToast(msg, 2400),
+  });
+  mpClient.connect(activeProfile, gameHud.store.state, player.row, player.col, player.facing);
 
   const triggerInteract = () => {
     if (activeDoor) {
       actionBtn.classList.remove('visible');
       gameHud.interactDoor(activeDoor);
+    } else if (activeRemotePlayer) {
+      actionBtn.classList.remove('visible');
+      mpClient.sendChallenge(activeRemotePlayer.playerId);
+      showToast(`Challenged ${activeRemotePlayer.name} to PVP!`);
     } else if (activeNpc) {
       actionBtn.classList.remove('visible');
       gameHud.interactNpc(activeNpc);
@@ -740,13 +789,20 @@ async function bootstrap(): Promise<void> {
       doorHighlightMesh.visible = false;
     }
 
-    // Check facing/adjacent wooden signpost & NPCs
+    // Check facing/adjacent wooden signpost, NPCs & online remote players
     activeSign = findAdjacentSign(player.row, player.col, signAt);
     activeNpc = findAdjacentNpc(player.row, player.col, npcAt);
+    activeRemotePlayer =
+      mpClient
+        .getRemotePlayers()
+        .find((rp) => Math.abs(rp.row - player.row) + Math.abs(rp.col - player.col) === 1) ?? null;
 
     if (activeDoor) {
       const label = activeDoor.name.length > 26 ? `${activeDoor.name.slice(0, 25)}…` : activeDoor.name;
       actionBtn.textContent = `[E] ${label}`;
+      refreshActionBtnVisibility();
+    } else if (activeRemotePlayer) {
+      actionBtn.textContent = `[E] PVP: ${activeRemotePlayer.name}`;
       refreshActionBtnVisibility();
     } else if (activeNpc) {
       const verb = activeNpc.role === 'trainer' ? 'Battle' : 'Talk';
@@ -796,9 +852,12 @@ async function bootstrap(): Promise<void> {
     const { finishedStep } = player.update(dt);
     if (finishedStep) {
       gameHud.recordStep();
+      mpClient.sendMove(player.row, player.col, player.facing);
       updateTileStatus();
-      const sem = world.grid[player.row * world.width + player.col];
-      gameHud.checkGrassEncounterStep(sem === SEM_TALL_GRASS);
+      if (!mpClient.isConnected()) {
+        const sem = world.grid[player.row * world.width + player.col];
+        gameHud.checkGrassEncounterStep(sem === SEM_TALL_GRASS);
+      }
     }
 
     // Smooth Paper Mario orbital yaw interpolation + billboard tracking

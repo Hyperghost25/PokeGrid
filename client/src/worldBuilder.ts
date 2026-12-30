@@ -3,6 +3,9 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import { buildGroundChunks, repaintGroundChunksInBounds, type AssetTextures, type GroundChunk } from './textures';
 import { SEM_TALL_GRASS, type BuildingSpec, type NpcSpec, type WorldData } from './types';
 import { spawnCampusNpcs } from './core/overworld';
+import type { RemotePlayerState } from './net/mpClient';
+import type { SpriteBaker } from './spriteBaker';
+import { createDefaultProfile } from './trainerProfile';
 
 function scaleQuadUVs(geom: THREE.BufferGeometry, repeatU: number, repeatV: number): THREE.BufferGeometry {
   const uv = geom.attributes.uv as THREE.BufferAttribute;
@@ -125,6 +128,7 @@ export interface BuiltWorld {
   repaintGround: (minR: number, minC: number, maxR: number, maxC: number) => void;
   rebuildStructures: () => void;
   setBillboardYaw: (yawRad: number) => void;
+  syncRemotePlayers: (players: RemotePlayerState[], baker: SpriteBaker) => void;
 }
 
 export function buildWorldScene(
@@ -211,6 +215,9 @@ export function buildWorldScene(
   }
   let billboardBatches: BillboardBatch[] = [];
   let npcBillboards: NpcBillboard[] = [];
+  const remoteGroup = new THREE.Group();
+  root.add(remoteGroup);
+  const remoteMeshes = new Map<string, { mesh: THREE.Mesh; row: number; col: number; tiltX: number }>();
   let currentBillboardYaw = 0;
 
   const npcTextureCache = new Map<string, THREE.CanvasTexture>();
@@ -281,6 +288,10 @@ export function buildWorldScene(
     for (const n of npcBillboards) {
       n.mesh.rotation.order = 'YXZ';
       n.mesh.rotation.set(n.tiltX, yawRad, 0);
+    }
+    for (const r of remoteMeshes.values()) {
+      r.mesh.rotation.order = 'YXZ';
+      r.mesh.rotation.set(r.tiltX, yawRad, 0);
     }
   };
 
@@ -492,6 +503,92 @@ export function buildWorldScene(
         applyBillboardBatchYaw(batch, yawRad);
       }
       applyNpcYaw(yawRad);
+    },
+    syncRemotePlayers: (players: RemotePlayerState[], baker: SpriteBaker) => {
+      const seen = new Set<string>();
+      const dirRowMap: Record<string, number> = { down: 0, up: 1, left: 2, right: 3 };
+      for (const p of players) {
+        seen.add(p.playerId);
+        let entry = remoteMeshes.get(p.playerId);
+        const dirRow = dirRowMap[p.facing] ?? 0;
+
+        // Bake front frame of remote player's customized walk sprite
+        const prof = createDefaultProfile();
+        prof.name = p.name;
+        prof.gender = p.gender;
+        prof.archetype = (p.archetype as typeof prof.archetype) ?? 'ace';
+        prof.hairId = (p.hairId as typeof prof.hairId) ?? 'spiky';
+        prof.headgearId = (p.headgearId as typeof prof.headgearId) ?? 'cap';
+        if (p.ramps) prof.ramps = p.ramps;
+        const baked = baker.bakeCharacterAssets(prof);
+
+        const frameCanvas = document.createElement('canvas');
+        frameCanvas.width = 32;
+        frameCanvas.height = 32;
+        const fctx = frameCanvas.getContext('2d')!;
+        fctx.imageSmoothingEnabled = false;
+        const fw = baked.bakedWalkCanvas.width / 4;
+        const fh = baked.bakedWalkCanvas.height / 4;
+        fctx.drawImage(baked.bakedWalkCanvas, 0, dirRow * fh, fw, fh, 0, 0, 32, 32);
+
+        const tex = new THREE.CanvasTexture(frameCanvas);
+        tex.magFilter = THREE.NearestFilter;
+        tex.minFilter = THREE.NearestFilter;
+        tex.colorSpace = THREE.SRGBColorSpace;
+
+        if (!entry) {
+          const geom = new THREE.PlaneGeometry(1.15, 1.45);
+          geom.translate(0, 0.72, 0);
+          const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, alphaTest: 0.4, side: THREE.DoubleSide });
+          const mesh = new THREE.Mesh(geom, mat);
+          mesh.rotation.order = 'YXZ';
+          mesh.rotation.set(-0.28, currentBillboardYaw, 0);
+
+          // Online player name tag above head
+          const tagCanvas = document.createElement('canvas');
+          tagCanvas.width = 128;
+          tagCanvas.height = 28;
+          const tctx = tagCanvas.getContext('2d')!;
+          tctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+          tctx.fillRect(8, 2, 112, 22);
+          tctx.strokeStyle = '#22c55e';
+          tctx.lineWidth = 2;
+          tctx.strokeRect(8, 2, 112, 22);
+          tctx.fillStyle = '#f8fafc';
+          tctx.font = 'bold 13px monospace';
+          tctx.textAlign = 'center';
+          tctx.textBaseline = 'middle';
+          tctx.fillText(p.name.slice(0, 10), 64, 14);
+          const tagTex = new THREE.CanvasTexture(tagCanvas);
+          const tagMesh = new THREE.Mesh(
+            new THREE.PlaneGeometry(1.1, 0.24),
+            new THREE.MeshBasicMaterial({ map: tagTex, transparent: true, side: THREE.DoubleSide })
+          );
+          tagMesh.position.set(0, 1.62, 0.02);
+          mesh.add(tagMesh);
+
+          remoteGroup.add(mesh);
+          entry = { mesh, row: p.row, col: p.col, tiltX: -0.28 };
+          remoteMeshes.set(p.playerId, entry);
+        } else {
+          const mat = entry.mesh.material as THREE.MeshBasicMaterial;
+          mat.map?.dispose();
+          mat.map = tex;
+          mat.needsUpdate = true;
+        }
+        entry.row = p.row;
+        entry.col = p.col;
+        entry.mesh.position.set(p.col + 0.5, 0, p.row + 0.5);
+      }
+
+      for (const [pid, entry] of remoteMeshes) {
+        if (!seen.has(pid)) {
+          remoteGroup.remove(entry.mesh);
+          entry.mesh.geometry.dispose();
+          (entry.mesh.material as THREE.Material).dispose();
+          remoteMeshes.delete(pid);
+        }
+      }
     },
   };
 }

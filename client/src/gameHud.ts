@@ -249,7 +249,7 @@ export class GameHud {
     });
   }
 
-  private saveProgress(): void {
+  public saveProgress(): void {
     this.storage.setItem(SAVE_STORAGE_KEY, serializeGameState(this.store.state));
   }
 
@@ -306,42 +306,9 @@ export class GameHud {
       const code = roomInput.value.trim().toUpperCase() || 'GRID';
       roomInput.value = code;
       activeLink?.leave();
-      activeLink = new PvpLinkClient({
-        onStatus: (s) => {
-          statusEl.textContent = s;
-        },
-        onPeerMatched: (peer, sharedSeed) => {
-          const link = activeLink;
-          activeLink = null;
-          this.closeModal();
-          const session = createPvpSession(
-            sharedSeed,
-            {
-              name: this.trainerProfile.name,
-              archetype: this.trainerProfile.archetype,
-              cardDataUrl: this.bakedCardDataUrl ?? undefined,
-            },
-            this.party,
-            peer.trainer,
-            peer.party
-          );
-          this.launchPvpBattle(session, link);
-        },
-        onPeerAction: () => {},
-        onPeerSwitch: () => {},
-        onPeerLeft: () => {
-          statusEl.textContent = `Opponent disconnected from room ${code}.`;
-        },
+      activeLink = this.connectPvpRoom(code, (s) => {
+        statusEl.textContent = s;
       });
-      activeLink.joinRoom(
-        code,
-        {
-          name: this.trainerProfile.name,
-          archetype: this.trainerProfile.archetype,
-          cardDataUrl: this.bakedCardDataUrl ?? undefined,
-        },
-        this.party
-      );
     });
 
     this.modalBody.querySelector('#pg-pvp-spar')?.addEventListener('click', () => {
@@ -362,6 +329,52 @@ export class GameHud {
       );
       this.launchPvpBattle(session, null);
     });
+  }
+
+  public joinPvpRoom(roomCode: string): void {
+    this.openPvpLobby();
+    const roomInput = this.modalBody.querySelector<HTMLInputElement>('#pg-pvp-room');
+    const statusEl = this.modalBody.querySelector<HTMLElement>('#pg-pvp-status');
+    if (roomInput) roomInput.value = roomCode;
+    this.connectPvpRoom(roomCode, (s) => {
+      if (statusEl) statusEl.textContent = s;
+    });
+  }
+
+  private connectPvpRoom(code: string, onStatus: (s: string) => void): PvpLinkClient {
+    const link = new PvpLinkClient({
+      onStatus,
+      onPeerMatched: (peer, sharedSeed) => {
+        this.closeModal();
+        const session = createPvpSession(
+          sharedSeed,
+          {
+            name: this.trainerProfile.name,
+            archetype: this.trainerProfile.archetype,
+            cardDataUrl: this.bakedCardDataUrl ?? undefined,
+          },
+          this.party,
+          peer.trainer,
+          peer.party
+        );
+        this.launchPvpBattle(session, link);
+      },
+      onPeerAction: () => {},
+      onPeerSwitch: () => {},
+      onPeerLeft: () => {
+        onStatus(`Opponent disconnected from room ${code}.`);
+      },
+    });
+    link.joinRoom(
+      code,
+      {
+        name: this.trainerProfile.name,
+        archetype: this.trainerProfile.archetype,
+        cardDataUrl: this.bakedCardDataUrl ?? undefined,
+      },
+      this.party
+    );
+    return link;
   }
 
   private launchPvpBattle(session: PvpSessionState, linkClient: PvpLinkClient | null): void {
